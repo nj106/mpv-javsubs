@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""javsubs 定时运行器：每 INTERVAL 秒扫描 SCAN_DIR，用 javsubs-cli 下载同名 .srt，
+新出现的未命中通过 Pushover 汇总推送（同一文件只推一次）。"""
+import json, os, subprocess, sys, time, urllib.parse, urllib.request
+
+SCAN_DIR = os.environ.get("SCAN_DIR", "/data")
+INTERVAL = int(os.environ.get("INTERVAL", "1800"))
+STATE = os.environ.get("STATE_DIR", "/state")
+SOURCES = os.environ.get("SOURCES", "xunlei,subtitlecat")
+LANGS = os.environ.get("PREFER_LANGS", "zh-CN,zh-TW")
+JOBS = os.environ.get("JOBS", "2")
+DRY = os.environ.get("DRY_RUN", "0") == "1"
+PROXY = os.environ.get("JAVSUBS_PROXY", os.environ.get("HTTPS_PROXY", ""))
+REF = os.environ.get("SRC_REF", "main")
+CLI_URL = f"https://raw.githubusercontent.com/nj106/mpv-javsubs/{REF}/cli/javsubs_cli.py"
+CLI = "/tmp/javsubs_cli.py"
+PO_TOKEN = os.environ.get("PUSHOVER_TOKEN", "")
+PO_USER = os.environ.get("PUSHOVER_USER", "")
+PO_DEVICE = os.environ.get("PUSHOVER_DEVICE", "")
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def fetch_cli():
+    for i in range(5):
+        try:
+            data = urllib.request.urlopen(CLI_URL, timeout=60).read()
+            with open(CLI, "wb") as f:
+                f.write(data)
+            log("已获取 javsubs_cli.py", len(data), "bytes")
+            return True
+        except Exception as e:
+            log("获取 javsubs_cli.py 失败", e)
+            time.sleep(30)
+    return os.path.exists(CLI)
+
+
+def pushover(title, msg):
+    if not (PO_TOKEN and PO_USER):
+        log("未配置 Pushover，跳过推送")
+        return
+    body = {"token": PO_TOKEN, "user": PO_USER, "title": title, "message": msg[:1000]}
+    if PO_DEVICE:
+        body["device"] = PO_DEVICE
+    try:
+        urllib.request.urlopen("https://api.pushover.net/1/messages.json",
+                               urllib.parse.urlencode(body).encode(), timeout=30).read()
+        log("Pushover 已推送")
+    except Exception as e:
+        log("Pushover 推送失败", e)
+
+
+def load_seen():
+    try:
+        with open(os.path.join(STATE, "notified.json"), encoding="utf-8") as f:
+            return set(json.load(f))
+    except Exception:
+        return set()
+
+
+def save_seen(seen):
+    with open(os.path.join(STATE, "notified.json"), "w", encoding="utf-8") as f:
+        json.dump(sorted(seen), f, ensure_ascii=False)
+
+
+def run_once():
+    report = os.path.join(STATE, "last.json")
+    cmd = [sys.executable, CLI, SCAN_DIR, "-r", "--source", SOURCES,
+           "--prefer-langs", LANGS, "-j", JOBS, "--json", report]
+    if PROXY:
+        cmd += ["--proxy", PROXY]
+    if DRY:
+        cmd.append("--dry-run")
+    log("开始扫描", SCAN_DIR, "dry-run" if DRY else "")
+    subprocess.run(cmd)
+    try:
+        with open(report, encoding="utf-8") as f:
+            rep = json.load(f)
+    except Exception as e:
+        log("读取报告失败", e)
+        return
+    items = rep.get("items", [])
+    ok = [i["file"] for i in items if i.get("status") == "OK"]
+    fails = [i["file"] for i in items if i.get("status") == "FAIL"]
+    present = {i["file"] for i in items}
+    seen = load_seen() & present  # 文件已移走的不再记
+    new_fail = [f for f in fails if f not in seen]
+    lines = []
+    if ok:
+        lines.append(f"新下字幕 {len(ok)} 个：\n" + "\n".join(ok))
+    if new_fail:
+        lines.append(f"未找到字幕 {len(new_fail)} 个：\n" + "\n".join(new_fail))
+    if lines and not DRY:
+        pushover("字幕下载", "\n\n".join(lines))
+    save_seen(seen | set(new_fail))
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    if not fetch_cli():
+        log("无法获取 javsubs_cli.py，退出")
+        sys.exit(1)
+    while True:
+        try:
+            run_once()
+        except Exception as e:
+            log("本轮异常", e)
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

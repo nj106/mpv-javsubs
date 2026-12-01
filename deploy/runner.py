@@ -15,6 +15,11 @@ PROXY = os.environ.get("JAVSUBS_PROXY", os.environ.get("HTTPS_PROXY", ""))
 REF = os.environ.get("SRC_REF", "main")
 CLI_URL = f"https://raw.githubusercontent.com/nj106/mpv-javsubs/{REF}/cli/javsubs_cli.py"
 CLI = "/tmp/javsubs_cli.py"
+STABLE_MIN = int(os.environ.get("STABLE_MIN", "10"))
+VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".mov", ".ts", ".m2ts",
+              ".rmvb", ".mpg", ".mpeg", ".m4v", ".vob", ".asf", ".ogv", ".divx", ".3gp",
+              ".rm", ".f4v", ".mts"}
+PARTIAL_SUFFIX = (".!qb", ".part", ".aria2", ".tmp", ".crdownload", ".!ut", ".bc!")
 PO_TOKEN = os.environ.get("PUSHOVER_TOKEN", "")
 PO_USER = os.environ.get("PUSHOVER_USER", "")
 PO_DEVICE = os.environ.get("PUSHOVER_DEVICE", "")
@@ -66,9 +71,39 @@ def save_seen(seen):
         json.dump(sorted(seen), f, ensure_ascii=False)
 
 
+def finished_videos():
+    """只挑下载完成的视频：跳过 qB 等未完成后缀、旁边有未完成标记的、最近 STABLE_MIN 分钟内还在变的。"""
+    out, skipped = [], 0
+    now = time.time()
+    for root, _, files in os.walk(SCAN_DIR):
+        low = {f.lower() for f in files}
+        for f in files:
+            fl = f.lower()
+            if os.path.splitext(fl)[1] not in VIDEO_EXTS:
+                continue
+            if any(fl + s in low for s in PARTIAL_SUFFIX):
+                skipped += 1
+                continue
+            fp = os.path.join(root, f)
+            try:
+                if now - os.path.getmtime(fp) < STABLE_MIN * 60:
+                    skipped += 1
+                    continue
+            except OSError:
+                continue
+            out.append(fp)
+    return out, skipped
+
+
 def run_once():
     report = os.path.join(STATE, "last.json")
-    cmd = [sys.executable, CLI, SCAN_DIR, "-r", "--source", SOURCES,
+    vids, skipped = finished_videos()
+    if skipped:
+        log("跳过未下载完成的视频", skipped, "个")
+    if not vids:
+        log("没有下载完成的视频，本轮跳过")
+        return
+    cmd = [sys.executable, CLI, *vids, "--source", SOURCES,
            "--prefer-langs", LANGS, "-j", JOBS, "--min-score", MIN_SCORE, "--json", report]
     if PROXY:
         cmd += ["--proxy", PROXY]

@@ -29,7 +29,7 @@ services:
       - python3
       - -u
       - -c
-      - "import urllib.request as u;open('/tmp/runner.py','wb').write(u.urlopen('https://raw.githubusercontent.com/nj106/mpv-javsubs/main/deploy/runner.py',timeout=60).read());exec(open('/tmp/runner.py').read())"
+      - "import time,urllib.request as u;open('/tmp/runner.py','wb').write(u.urlopen('https://raw.githubusercontent.com/nj106/mpv-javsubs/main/deploy/runner.py?t=%d'%time.time(),timeout=60).read());exec(open('/tmp/runner.py').read())"
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
     logging:

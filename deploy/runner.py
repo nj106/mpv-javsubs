@@ -10,6 +10,7 @@ SOURCES = os.environ.get("SOURCES", "xunlei,subtitlecat")
 LANGS = os.environ.get("PREFER_LANGS", "zh-CN,zh-TW")
 JOBS = os.environ.get("JOBS", "2")
 MIN_SCORE = os.environ.get("MIN_SCORE", "90")
+KEEP = os.environ.get("KEEP", "3")
 DRY = os.environ.get("DRY_RUN", "0") == "1"
 PROXY = os.environ.get("JAVSUBS_PROXY", os.environ.get("HTTPS_PROXY", ""))
 REF = os.environ.get("SRC_REF", "main")
@@ -110,7 +111,7 @@ def run_once():
         log("没有下载完成的视频，本轮跳过")
         return
     cmd = [sys.executable, CLI, *vids, "--source", SOURCES,
-           "--prefer-langs", LANGS, "-j", JOBS, "--min-score", MIN_SCORE, "--json", report]
+           "--prefer-langs", LANGS, "-j", JOBS, "--min-score", MIN_SCORE, "--keep", KEEP, "--json", report]
     if PROXY:
         cmd += ["--proxy", PROXY]
     if DRY:

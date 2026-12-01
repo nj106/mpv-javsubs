@@ -95,7 +95,8 @@ def run_once():
         lines.append(f"未找到字幕 {len(new_fail)} 个：\n" + "\n".join(new_fail))
     if lines and not DRY:
         pushover("字幕下载", "\n\n".join(lines))
-    save_seen(seen | set(new_fail))
+    if not DRY:
+        save_seen(seen | set(new_fail))
 
 
 def main():

@@ -619,9 +619,17 @@ def to_srt(raw: bytes, src_ext: str):
 # ----------------------------------------------------------------------------
 # 单个视频处理
 # ----------------------------------------------------------------------------
-def find_existing(video_path, out_dir, tag_lang):
+def numbered_stem(stem, i):
+    """多份字幕的命名：ANKK-092-U → ANKK-092-U1；末尾是数字时加连字符（ABC-123 → ABC-123-1）。"""
+    return f"{stem}{i}" if stem[-1:].isalpha() else f"{stem}-{i}"
+
+
+def find_existing(video_path, out_dir, tag_lang, keep=1):
     stem = os.path.splitext(os.path.basename(video_path))[0]
     d = out_dir or os.path.dirname(video_path)
+    if keep > 1:
+        return [p for p in (os.path.join(d, f"{stem}.srt"),
+                            os.path.join(d, f"{numbered_stem(stem, 1)}.srt")) if os.path.isfile(p)]
     if tag_lang:
         return [p for p in (os.path.join(d, f"{stem}.zh-CN.srt"),
                             os.path.join(d, f"{stem}.zh-TW.srt")) if os.path.isfile(p)]
@@ -641,7 +649,7 @@ def process_video(video_path, opt, http):
         res["detail"] = "无法从文件名得到关键词"
         return res
 
-    existing = find_existing(video_path, opt.out_dir, opt.tag_lang)
+    existing = find_existing(video_path, opt.out_dir, opt.tag_lang, opt.keep)
     if existing and not opt.overwrite:
         res["status"] = "SKIP"
         res["detail"] = "已存在 " + os.path.basename(existing[0])
@@ -683,8 +691,11 @@ def process_video(video_path, opt, http):
         return res
 
     # 逐个候选尝试，坏的就换下一个（迅雷上确有源头就损坏的文件）
-    tried = []
-    for cand in items[:opt.tries]:
+    # --keep N>1：按分数保留前 N 个可用且大小不同的字幕，命名 <视频名>1/2/3.srt
+    tried, saved, sizes = [], [], set()
+    pool = items[:opt.tries] if opt.keep <= 1 else [
+        c for c in items if not opt.min_score or c["score"] >= opt.min_score][:max(opt.tries, opt.keep * 4)]
+    for cand in pool:
         try:
             raw = http.get(cand["url"], referer=SUBCAT_BASE if cand["source"] == "SubtitleCat" else None)
         except Exception as e:
@@ -707,21 +718,33 @@ def process_video(video_path, opt, http):
         out_dir = opt.out_dir or os.path.dirname(video_path)
         if out_dir and not os.path.isdir(out_dir):
             os.makedirs(out_dir, exist_ok=True)
-        suffix = f".{cand['lang']}" if opt.tag_lang else ""
-        out_path = os.path.join(out_dir, f"{stem}{suffix}.srt")
         if opt.bom:
             data = b"\xef\xbb\xbf" + srt.encode("utf-8")
         else:
             data = srt.encode("utf-8")
+        if opt.keep > 1:
+            if len(data) in sizes:
+                tried.append(f"{cand['source']} 与已保存字幕大小相同，去重")
+                continue
+            sizes.add(len(data))
+            out_path = os.path.join(out_dir, f"{numbered_stem(stem, len(saved) + 1)}.srt")
+        else:
+            suffix = f".{cand['lang']}" if opt.tag_lang else ""
+            out_path = os.path.join(out_dir, f"{stem}{suffix}.srt")
         with open(out_path, "wb") as f:
             f.write(data)
 
         han = sum(1 for c in srt if "\u4e00" <= c <= "\u9fff")
+        saved.append((out_path, f"{cand['source']} {cand['ext'].upper()} {cand['lang']} "
+                                f"score={cand['score']} {cand['dur_match']} "
+                                f"{han}汉字 {ncues}条 源编码={enc}"))
+        if len(saved) >= max(opt.keep, 1):
+            break
+
+    if saved:
         res["status"] = "OK"
-        res["out"] = out_path
-        res["detail"] = (f"{cand['source']} {cand['ext'].upper()} {cand['lang']} "
-                         f"score={cand['score']} {cand['dur_match']} "
-                         f"{han}汉字 {ncues}条 源编码={enc}")
+        res["out"] = ", ".join(p for p, _ in saved)
+        res["detail"] = " | ".join(d for _, d in saved)
         return res
 
     res["status"] = "FAIL"
@@ -776,6 +799,8 @@ def main(argv=None):
                          "SubtitleCat 在国内经常超时，批量时很慢）")
     ap.add_argument("--prefer-langs", default="zh-CN,zh-TW", help="语言优先顺序")
     ap.add_argument("--tries", type=int, default=3, help="每个视频最多尝试几个候选（默认 3）")
+    ap.add_argument("--keep", type=int, default=1,
+                    help="保留分数最高的前 N 个可用字幕（大小相同去重），命名 <视频名>1.srt…（默认 1）")
     ap.add_argument("--min-score", type=int, default=0, help="低于该分数视为无匹配")
     ap.add_argument("--tag-lang", action="store_true", help="文件名带语言标记：<视频>.zh-CN.srt")
     ap.add_argument("--bom", action="store_true", help="输出带 UTF-8 BOM（部分老播放器需要）")

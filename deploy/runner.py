@@ -9,6 +9,7 @@ STATE = os.environ.get("STATE_DIR", "/state")
 SOURCES = os.environ.get("SOURCES", "xunlei,subtitlecat")
 LANGS = os.environ.get("PREFER_LANGS", "zh-CN,zh-TW")
 JOBS = os.environ.get("JOBS", "2")
+MIN_SCORE = os.environ.get("MIN_SCORE", "90")
 DRY = os.environ.get("DRY_RUN", "0") == "1"
 PROXY = os.environ.get("JAVSUBS_PROXY", os.environ.get("HTTPS_PROXY", ""))
 REF = os.environ.get("SRC_REF", "main")
@@ -68,7 +69,7 @@ def save_seen(seen):
 def run_once():
     report = os.path.join(STATE, "last.json")
     cmd = [sys.executable, CLI, SCAN_DIR, "-r", "--source", SOURCES,
-           "--prefer-langs", LANGS, "-j", JOBS, "--json", report]
+           "--prefer-langs", LANGS, "-j", JOBS, "--min-score", MIN_SCORE, "--json", report]
     if PROXY:
         cmd += ["--proxy", PROXY]
     if DRY:

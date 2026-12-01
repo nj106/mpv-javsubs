@@ -1,0 +1,42 @@
+services:
+  javsubs:
+    image: python:3.12-alpine
+    container_name: javsubs
+    network_mode: bridge
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - HTTP_PROXY=${PROXY_URL}
+      - HTTPS_PROXY=${PROXY_URL}
+      - NO_PROXY=localhost,127.0.0.1,10.10.10.0/24
+      - JAVSUBS_PROXY=${PROXY_URL}
+      - SCAN_DIR=/data
+      - STATE_DIR=/state
+      - INTERVAL=${INTERVAL:-1800}
+      - SOURCES=xunlei,subtitlecat
+      - PREFER_LANGS=zh-CN,zh-TW
+      - JOBS=2
+      - DRY_RUN=${DRY_RUN:-0}
+      - SRC_REF=main
+      - PUSHOVER_TOKEN=${PUSHOVER_TOKEN}
+      - PUSHOVER_USER=${PUSHOVER_USER}
+      - PUSHOVER_DEVICE=${PUSHOVER_DEVICE}
+    volumes:
+      - ${QB_DOWNLOAD_PATH}:/data
+      - javsubs_state:/state
+    command:
+      - python3
+      - -u
+      - -c
+      - "import urllib.request as u;open('/tmp/runner.py','wb').write(u.urlopen('https://raw.githubusercontent.com/nj106/mpv-javsubs/main/deploy/runner.py',timeout=60).read());exec(open('/tmp/runner.py').read())"
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  javsubs_state:
+    name: javsubs_state

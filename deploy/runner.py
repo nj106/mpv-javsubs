@@ -15,6 +15,7 @@ PROXY = os.environ.get("JAVSUBS_PROXY", os.environ.get("HTTPS_PROXY", ""))
 REF = os.environ.get("SRC_REF", "main")
 CLI_URL = f"https://raw.githubusercontent.com/nj106/mpv-javsubs/{REF}/cli/javsubs_cli.py"
 CLI = "/tmp/javsubs_cli.py"
+MIN_SIZE_MB = int(os.environ.get("MIN_SIZE_MB", "1024"))
 STABLE_MIN = int(os.environ.get("STABLE_MIN", "10"))
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".mov", ".ts", ".m2ts",
               ".rmvb", ".mpg", ".mpeg", ".m4v", ".vob", ".asf", ".ogv", ".divx", ".3gp",
@@ -72,8 +73,8 @@ def save_seen(seen):
 
 
 def finished_videos():
-    """只挑下载完成的视频：跳过 qB 等未完成后缀、旁边有未完成标记的、最近 STABLE_MIN 分钟内还在变的。"""
-    out, skipped = [], 0
+    """只挑下载完成且不小于 MIN_SIZE_MB 的视频：跳过 qB 等未完成后缀、旁边有未完成标记的、最近 STABLE_MIN 分钟内还在变的。"""
+    out, skipped, small = [], 0, 0
     now = time.time()
     for root, _, files in os.walk(SCAN_DIR):
         low = {f.lower() for f in files}
@@ -89,17 +90,22 @@ def finished_videos():
                 if now - os.path.getmtime(fp) < STABLE_MIN * 60:
                     skipped += 1
                     continue
+                if os.path.getsize(fp) < MIN_SIZE_MB * 1024 * 1024:
+                    small += 1
+                    continue
             except OSError:
                 continue
             out.append(fp)
-    return out, skipped
+    return out, skipped, small
 
 
 def run_once():
     report = os.path.join(STATE, "last.json")
-    vids, skipped = finished_videos()
+    vids, skipped, small = finished_videos()
     if skipped:
         log("跳过未下载完成的视频", skipped, "个")
+    if small:
+        log("跳过小于", MIN_SIZE_MB, "MB 的视频（广告等）", small, "个")
     if not vids:
         log("没有下载完成的视频，本轮跳过")
         return

@@ -27,7 +27,7 @@ def log(*a):
 def fetch_cli():
     for i in range(5):
         try:
-            data = urllib.request.urlopen(CLI_URL, timeout=60).read()
+            data = urllib.request.urlopen(CLI_URL + "?t=%d" % time.time(), timeout=60).read()
             with open(CLI, "wb") as f:
                 f.write(data)
             log("已获取 javsubs_cli.py", len(data), "bytes")

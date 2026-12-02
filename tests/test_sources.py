@@ -463,24 +463,41 @@ class ProcessVideoTest(unittest.TestCase):
             cli.javzimu_search = orig
 
     def test_naming_dedupe_and_size_bonus(self):
-        small = _make_srt(10)                       # ~0.6KB，大小加分 0
-        big = _make_srt(2200)                       # ~100KB，大小加分 7
+        small = _make_srt(10)                       # ~0.8KB，大小加分 0
+        near = _make_srt(13)                        # 比 small 大约 250B（≤0.3KB）
+        big = _make_srt(2200)                       # ~160KB，大小加分 14
+        self.assertLessEqual(len(near) - len(small), 307)
         a = _cand("ABC-123 简体.srt", "zh-CN", True, "https://x/a.srt")    # 原分 106
         b = _cand("ABC-123 繁体.srt", "zh-TW", True, "https://x/b.srt")    # 原分 98，与 A 同大小
-        c = _cand("ABC-123.srt", "zh-CN", False, "https://x/c.srt")        # 原分 100 + 大小 7 = 107
-        res, files = self._run([a, b, c], {
+        c = _cand("ABC-123.srt", "zh-CN", False, "https://x/c.srt")        # 原分 100 + 大小 14 = 114
+        d = _cand("ABC-123 中文.srt", "zh-CN", False, "https://x/d.srt")   # 原分 100，与 A 相差 ≤0.3KB 且更大
+        res, files = self._run([a, b, c, d], {
             "https://x/a.srt": small, "https://x/b.srt": small,
-            "https://x/c.srt": big})
+            "https://x/c.srt": big, "https://x/d.srt": near})
         self.assertEqual(res["status"], "OK")
-        # 数字结尾的视频名：最高分 <名>.srt，其次 <名>-1.srt；B 与 A 同大小被去重
+        # 数字结尾的视频名：最高分 <名>.srt，其次 <名>-1.srt
         self.assertEqual(sorted(files), ["ABC-123-1.srt", "ABC-123.srt"])
         self.assertEqual(files["ABC-123.srt"], cli.normalize_srt(
             big.decode())[0].encode())              # C 靠大小加分反超 A 排第一
         self.assertEqual(files["ABC-123-1.srt"], cli.normalize_srt(
-            small.decode())[0].encode())
+            near.decode())[0].encode())             # A/D 相差 ≤0.3KB 只保留较大的 D，A、B 均去重
         bonus = cli.size_bonus(len(cli.normalize_srt(big.decode())[0].encode()))
         self.assertGreater(bonus, 6)  # 足以让 C（原分 100）反超 A（原分 106）
         self.assertIn(f"score={100 + bonus}(原100+大小{bonus})", res["detail"])
+
+    def test_dedupe_by_size_clusters(self):
+        def v(nbytes, score):
+            return ({"score": score}, b"x" * nbytes, "utf-8", 1, "")
+        kept, dropped = cli._dedupe_by_size(
+            [v(1000, 90), v(1200, 80), v(2000, 70), v(2308, 60)])
+        self.assertEqual(sorted(len(k[1]) for k in kept), [1200, 2000, 2308])
+        self.assertEqual(dropped, 1)                # 1000 与 1200 相差 200 ≤307 被去重
+        kept, _ = cli._dedupe_by_size([v(1000, 90), v(1307, 80)])
+        self.assertEqual([len(k[1]) for k in kept], [1307])   # 相差恰 307 → 只留最大
+        kept, _ = cli._dedupe_by_size([v(1000, 90), v(1308, 80)])
+        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 1308])  # 相差 308 → 都留
+        kept, _ = cli._dedupe_by_size([v(1000, 80), v(1000, 90)])
+        self.assertEqual(kept[0][0]["score"], 90)   # 同大小取原分最高
 
     def test_non_chinese_candidate_filtered(self):
         en = _cand("ABC-123 English.srt", "en", True, "https://x/en.srt")

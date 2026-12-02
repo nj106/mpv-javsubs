@@ -823,6 +823,22 @@ def size_bonus(nbytes):
     return min(15, max(0, int((nbytes / 1024.0 - 20) / 10)))
 
 
+_DEDUPE_TOLERANCE = 307  # 0.3KB：大小相差在此内视为同一字幕
+
+
+def _dedupe_by_size(valid):
+    """按大小聚类去重：大小相差 ≤0.3KB 视为同一字幕，只保留最大的一份
+    （大小完全相同时取原分最高）。valid 为 [(cand, data, enc, ncues, srt)]。
+    返回 (kept, dropped_count)。"""
+    ordered = sorted(valid, key=lambda v: (-len(v[1]), -v[0]["score"]))
+    kept = []
+    for v in ordered:
+        if any(len(k[1]) - len(v[1]) <= _DEDUPE_TOLERANCE for k in kept):
+            continue
+        kept.append(v)
+    return kept, len(valid) - len(kept)
+
+
 # ----------------------------------------------------------------------------
 # 字幕处理
 # ----------------------------------------------------------------------------
@@ -1062,8 +1078,8 @@ def process_video(video_path, opt, http):
         return res
 
     # 逐个候选尝试下载并质检，坏的就换下一个（迅雷上确有源头就损坏的文件）
-    # 大小去重：最终文件大小相同只保留原分最高的一份；最终排名 = 原分 + 大小加分
-    # --keep N>1：保留前 N 份，命名 <视频名>.srt、<视频名>1.srt、<视频名>2.srt…
+    # 大小去重：大小相差 ≤0.3KB 视为同一字幕，只保留最大的一份（同大小取原分最高）
+    # 最终排名 = 原分 + 大小加分；--keep N>1 保留前 N 份，命名 <视频名>.srt、<视频名>1.srt…
     tried, valid = [], []
     pool = items[:opt.tries] if opt.keep <= 1 else [
         c for c in items if not opt.min_score or c["score"] >= opt.min_score][:max(opt.tries, opt.keep * 4)]
@@ -1087,18 +1103,14 @@ def process_video(video_path, opt, http):
             continue
         data = b"\xef\xbb\xbf" + srt.encode("utf-8") if opt.bom else srt.encode("utf-8")
         valid.append((cand, data, enc, ncues, srt))
-        if len({len(d) for _, d, _, _, _ in valid}) >= max(opt.keep, 1):
+        if len(_dedupe_by_size(valid)[0]) >= max(opt.keep, 1):
             break
 
-    # 大小去重（valid 已按原分降序，同大小首个即最高分），再按 原分+大小加分 定最终排名
-    by_size = {}
-    for cand, data, enc, ncues, srt in valid:
-        if len(data) in by_size:
-            tried.append(f"{cand['source']} 与更高分字幕大小相同，去重")
-            continue
-        by_size[len(data)] = (cand, data, enc, ncues, srt)
-    ranked = sorted(by_size.values(),
-                    key=lambda v: -(v[0]["score"] + size_bonus(len(v[1]))))
+    # 大小去重后按 原分+大小加分 定最终排名
+    kept, dropped = _dedupe_by_size(valid)
+    if dropped:
+        tried.append(f"大小相近（≤0.3KB）去重 {dropped} 份，保留最大")
+    ranked = sorted(kept, key=lambda v: -(v[0]["score"] + size_bonus(len(v[1]))))
     chosen = ranked[:max(opt.keep, 1)]
 
     saved = []

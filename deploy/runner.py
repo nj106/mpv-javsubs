@@ -4,9 +4,9 @@
 import json, os, subprocess, sys, time, urllib.parse, urllib.request
 
 SCAN_DIR = os.environ.get("SCAN_DIR", "/data")
-INTERVAL = int(os.environ.get("INTERVAL", "1800"))
+INTERVAL = int(os.environ.get("INTERVAL", "3600"))
 STATE = os.environ.get("STATE_DIR", "/state")
-SOURCES = os.environ.get("SOURCES", "xunlei,subtitlecat,javzimu,aiyi1")
+SOURCES = os.environ.get("SOURCES", "xunlei,subtitlecat,javzimu,aiyi1,avsubtitles")
 LANGS = os.environ.get("PREFER_LANGS", "zh-CN,zh-TW")
 JOBS = os.environ.get("JOBS", "2")
 MIN_SCORE = os.environ.get("MIN_SCORE", "90")

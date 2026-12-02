@@ -13,6 +13,7 @@ import tempfile
 import types
 import unittest
 import urllib.error
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI_PATH = os.path.normpath(os.path.join(HERE, os.pardir, "cli", "javsubs_cli.py"))
@@ -532,3 +533,150 @@ class ProcessVideoTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ----------------------------------------------------------------------------
+# AVSubtitles（avsubtitles.com，2026-12-02 线上页面结构裁剪）
+# ----------------------------------------------------------------------------
+AVSUB_SEARCH = """
+<html><body>
+<a href="/movie44971/ipzz-508--karen-kaede-2025">IPZZ-508</a>
+<a href="/movie44971/ipzz-508--karen-kaede-2025">dup</a>
+<a href="/movie12345/ssni-497--someone-2023">SSNI-497</a>
+</body></html>
+"""
+
+AVSUB_MOVIE = """
+<table>
+<tr><td><img class="language-flag" src="/icons/language_ja.svg" /></td>
+<td><a class="link_button" href="/movie44971/ipzz-508--karen-kaede-2025/subtitles/ja/70001">Subtitles details</a></td>
+<td>IPZZ-508 - Japanese</td></tr>
+<tr><td><img class="language-flag" src="/icons/language_zh.svg" /></td>
+<td><a class="link_button" href="/movie44971/ipzz-508--karen-kaede-2025/subtitles/zh/76395">Subtitles details</a></td>
+<td>IPZZ-508 - Chinese</td></tr>
+</table>
+"""
+
+
+def _avsub_detail(preview_text, duration="1:57:50", member="IPZZ-508.1.www-avsubtitles-com++BOT++.zh.srt"):
+    return f"""
+<html><body>
+<div class="subtitles_content_label">Name:</div>
+<div class="subtitles_content_value">IPZZ-508 - Chinese</div>
+<div class="subtitles_content_label">Duration:</div>
+<div class="subtitles_content_value">{duration}</div>
+<div class="subtitles_content_label">Archive content:</div>
+<div class="subtitles_content_value">{member}</div>
+<form method="get" action="/download_page.php">
+<input type="hidden" name="subid" value="76395" />
+<input type="hidden" name="revid" value="20251204100627" />
+</form>
+<div class="subtitles_content_label">Preview:</div>
+<div>{preview_text}</div>
+</body></html>
+""".encode("utf-8")
+
+
+def _zip_bytes(members):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in members.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+class AvsubtitlesTest(unittest.TestCase):
+    def test_parse_search_matches_code(self):
+        paths = cli.parse_avsub_search(AVSUB_SEARCH, "IPZZ-508")
+        self.assertEqual(paths, ["/movie44971/ipzz-508--karen-kaede-2025"])
+
+    def test_parse_movie_zh_only(self):
+        paths = cli.parse_avsub_movie(AVSUB_MOVIE)
+        self.assertEqual(
+            paths, ["/movie44971/ipzz-508--karen-kaede-2025/subtitles/zh/76395"])
+
+    def test_parse_detail(self):
+        d = cli.parse_avsub_detail(
+            _avsub_detail("不好意思，我对负责的学生的升学指导格外投入").decode("utf-8"))
+        self.assertEqual(d["subid"], "76395")
+        self.assertEqual(d["revid"], "20251204100627")
+        self.assertEqual(d["ext"], "srt")
+        self.assertEqual(d["duration"], 7070)
+        self.assertEqual(d["name"], "IPZZ-508 - Chinese")
+
+    def test_detect_zh_script(self):
+        self.assertEqual(
+            cli._detect_zh_script("不好意思，我对负责的学生的升学指导格外投入"), "zh-CN")
+        self.assertEqual(
+            cli._detect_zh_script("不好意思，我對負責的學生的升學指導格外投入，這裡還沒結束"),
+            "zh-TW")
+        self.assertEqual(cli._detect_zh_script(""), "zh-CN")
+
+    def test_maybe_unzip(self):
+        srt = _make_srt(5)
+        raw, ext = cli.maybe_unzip(_zip_bytes({"a.zh.srt": srt, "readme.txt": b"x"}), "srt")
+        self.assertEqual((raw, ext), (srt, "srt"))
+        raw, ext = cli.maybe_unzip(_zip_bytes({"a.ass": b"[Script Info]"}), "srt")
+        self.assertEqual(ext, "ass")
+        raw, ext = cli.maybe_unzip(b"plain srt bytes", "srt")
+        self.assertEqual((raw, ext), (b"plain srt bytes", "srt"))
+        raw, ext = cli.maybe_unzip(_zip_bytes({"only.txt": b"x"}), "srt")
+        self.assertEqual(ext, "srt")  # 无字幕成员 → 原样返回，后续解析自然失败
+
+    def test_search_flow(self):
+        routes = {
+            f"{cli.AVSUB_BASE}/search_results.php?search=IPZZ-508": AVSUB_SEARCH.encode(),
+            f"{cli.AVSUB_BASE}/movie44971/ipzz-508--karen-kaede-2025": AVSUB_MOVIE.encode(),
+            f"{cli.AVSUB_BASE}/movie44971/ipzz-508--karen-kaede-2025/subtitles/zh/76395":
+                _avsub_detail("不好意思，我对负责的学生的升学指导格外投入"),
+        }
+        orig_sleep = cli.time.sleep
+        cli.time.sleep = lambda s: None
+        try:
+            cands, err = cli.avsubtitles_search(FakeHttp(routes), "IPZZ-508")
+        finally:
+            cli.time.sleep = orig_sleep
+        self.assertIsNone(err)
+        self.assertEqual(len(cands), 1)
+        c = cands[0]
+        self.assertEqual(c["source"], "AVSubtitles")
+        self.assertEqual(c["lang"], "zh-CN")
+        self.assertEqual(c["duration"], 7070)
+        self.assertEqual(
+            c["url"],
+            f"{cli.AVSUB_BASE}/download_sub.php?subid=76395&revid=20251204100627")
+        self.assertEqual(
+            c["pre_url"],
+            f"{cli.AVSUB_BASE}/download_page.php?subid=76395&revid=20251204100627")
+        self.assertEqual(c["referer"], c["pre_url"])
+
+    def test_process_video_zip_download(self):
+        srt = _make_srt(40)
+        pre = f"{cli.AVSUB_BASE}/download_page.php?subid=76395&revid=20251204100627"
+        url = f"{cli.AVSUB_BASE}/download_sub.php?subid=76395&revid=20251204100627"
+        cand = {"source": "AVSubtitles", "name": "IPZZ-508 - Chinese",
+                "lang": "zh-CN", "lang_explicit": True, "ext": "srt",
+                "url": url, "pre_url": pre, "pre_referer": "https://x/detail",
+                "referer": pre, "duration": 7070}
+        orig = cli.avsubtitles_search
+        cli.avsubtitles_search = lambda http, q: ([dict(cand)], None)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                video = os.path.join(d, "IPZZ-508.mp4")
+                open(video, "wb").close()
+                opt = types.SimpleNamespace(
+                    out_dir=None, tag_lang=False, keep=1, overwrite=False,
+                    no_duration=True, source="avsubtitles",
+                    prefer_langs=["zh-CN", "zh-TW"], probe_limit=6,
+                    min_score=90, dry_run=False, tries=3, bom=False, verbose=0)
+                fake = FakeHttp({pre: b"<html>download page</html>",
+                                 url: _zip_bytes({"IPZZ-508.zh.srt": srt})})
+                res = cli.process_video(video, opt, fake)
+                out = os.path.join(d, "IPZZ-508.srt")
+                self.assertTrue(os.path.isfile(out))
+                content = open(out, "rb").read()
+        finally:
+            cli.avsubtitles_search = orig
+        self.assertEqual(res["status"], "OK")
+        self.assertLess(fake.calls.index(pre), fake.calls.index(url))  # 先访问下载页再取文件
+        self.assertIn("这是中文台词内容用于测试字幕".encode("utf-8"), content)

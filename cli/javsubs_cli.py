@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.cookiejar
 import io
 import json
 import os
@@ -32,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ----------------------------------------------------------------------------
@@ -43,6 +45,7 @@ XUNLEI_API = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
 SUBCAT_BASE = "https://www.subtitlecat.com"
 JAVZIMU_BASE = "https://javzimu.com"
 AIYI1_BASE = "https://www.aiyi1.com"
+AVSUB_BASE = "https://www.avsubtitles.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
@@ -326,7 +329,7 @@ def probe_duration(path: str):
 # ----------------------------------------------------------------------------
 class Http:
     def __init__(self, timeout=20, proxy=None):
-        handlers = []
+        handlers = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         if not os.environ.get("HTTP_PROXY") and not os.environ.get("HTTPS_PROXY") \
@@ -784,6 +787,157 @@ def aiyi1_search(http, query):
     return items, None
 
 
+# ----------------------------------------------------------------------------
+# AVSubtitles（avsubtitles.com，无需登录；下载是 ZIP，且要先访问 download_page
+# 拿到 PHPSESSID 会话再请求 download_sub，否则 302 到 error_403）
+# ----------------------------------------------------------------------------
+_SIMPLIFIED_ONLY = set("这国个们时来对说过还进远运边达选连适么点为开关闭问间无万与东两严临举义乐习乡书买乱争于云亚产亲亿仅从仓价众优会伟传伤伦伪体余侠侣侦侧侨俭债倾偿储儿兑党兰关兴养兽内写军农冲决况冻净准凉减几凤凭凯击刘则刚创删么这里还给让认讲许论设访证评识诉诊词译诗诚话诞询该详语误请诸读课谁调谈谊谋谎谏谐谑谒谓谔谕谖谗谘谙谚谛谜谝谞谟谠谢谣谤谥谦谧谨谩谪谬谭谮谯谰谱谲谳谴谵谶贝贞负财贡责贤败账货质贩贪贫贬购贮贯贰贱贲贳贴贵贶贷贸费贺贻贼贽贾贿赀赁赂赃资赅赆赇赈赉赊赋赌赍赎赏赐赓赔赖赗赘赙赚赛赜赝赞赟赠赡赢赣")
+_TRADITIONAL_ONLY = set("這國個們時來對說過還進遠運邊達選連適麼點為開關閉問間無萬與東兩嚴臨舉義樂習鄉書買亂爭於雲亞產親億僅從倉價眾優會偉傳傷倫偽體餘俠侶偵側僑儉債傾償儲兒兌黨蘭關興養獸內寫軍農衝決況凍淨準涼減幾鳳憑凱擊劉則剛創刪麼這裡還給讓認講許論設訪證評識訴診詞譯詩誠話誕詢該詳語誤請諸讀課誰調談誼謀謊諫諧謔謁謂諤諭諼讒諮諳諺諦謎諞諝謨讜謝謠謗謚謙謐謹謾謫謬譚譖譙讕譜譎讞譴譫讖貝貞負財貢責賢敗賬貨質販貪貧貶購貯貫貳賤賁賂賄賅資賈賊賑賒賓賜賞賠賢賣賤賦質賬賭賴賺賻購賽賾贄贅贈贊贍贏贓贖贛")
+
+
+def _detect_zh_script(text):
+    """按简/繁专有字计数判断中文脚本，默认简体。"""
+    simp = sum(1 for c in text if c in _SIMPLIFIED_ONLY)
+    trad = sum(1 for c in text if c in _TRADITIONAL_ONLY)
+    return "zh-TW" if trad > simp else "zh-CN"
+
+
+def parse_avsub_search(html, query):
+    """搜索结果页 → 与番号匹配的电影页路径（最多 2 个）。"""
+    paths = []
+    for m in re.finditer(r'href="(/movie\d+/[^"]+)"', html):
+        if m.group(1) not in paths:
+            paths.append(m.group(1))
+    want = norm_code(extract_code(query) or query)
+    if want:
+        matched = [p for p in paths if want in norm_code(p)]
+        if matched:
+            return matched[:2]
+    return paths[:2]
+
+
+def parse_avsub_movie(html):
+    """电影页 → 中文字幕详情页路径列表。"""
+    out = []
+    for m in re.finditer(r'href="(/movie\d+/[^"]+/subtitles/zh/\d+)"', html):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _avsub_field(html, label):
+    m = re.search(r'subtitles_content_label">' + re.escape(label) +
+                  r'</div>\s*<div class="subtitles_content_value">(.*?)</div>',
+                  html, re.S)
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+
+
+def _parse_hms(text):
+    m = re.search(r"(\d+):(\d{2}):(\d{2})", text or "")
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    m = re.search(r"(\d+):(\d{2})(?!\d)", text or "")
+    if m:
+        return int(m.group(1)) * 60 + int(m.group(2))
+    return None
+
+
+def parse_avsub_detail(html):
+    m = re.search(r'name="revid"\s+value="(\d+)"', html)
+    m2 = re.search(r'name="subid"\s+value="(\d+)"', html)
+    if not m or not m2:
+        return None
+    member = _avsub_field(html, "Archive content:")
+    ext = member.rsplit(".", 1)[-1].lower() if "." in member else "srt"
+    if ext == "ssa":
+        ext = "ass"
+    if ext not in ("srt", "ass"):
+        ext = "srt"
+    preview = ""
+    i = html.find('subtitles_content_label">Preview:')
+    if i >= 0:
+        preview = re.sub(r"<[^>]+>", " ", html[i:i + 6000])
+    return {
+        "subid": m2.group(1),
+        "revid": m.group(1),
+        "name": _avsub_field(html, "Name:"),
+        "ext": ext,
+        "duration": _parse_hms(_avsub_field(html, "Duration:")),
+        "preview": preview,
+    }
+
+
+def avsubtitles_search(http, query):
+    try:
+        html = http.get(
+            f"{AVSUB_BASE}/search_results.php?search={urllib.parse.quote(query)}"
+        ).decode("utf-8", "replace")
+    except Exception as e:
+        return [], f"AVSubtitles 请求失败: {e}"
+    cands = []
+    for movie_path in parse_avsub_search(html, query):
+        try:
+            time.sleep(0.5)
+            movie = http.get(AVSUB_BASE + movie_path,
+                             referer=AVSUB_BASE + "/").decode("utf-8", "replace")
+        except Exception:
+            continue
+        for detail_path in parse_avsub_movie(movie)[:4]:
+            try:
+                time.sleep(0.5)
+                detail_url = AVSUB_BASE + detail_path
+                page = http.get(detail_url, referer=AVSUB_BASE + movie_path).decode(
+                    "utf-8", "replace")
+            except Exception:
+                continue
+            d = parse_avsub_detail(page)
+            if not d:
+                continue
+            pre_url = (f"{AVSUB_BASE}/download_page.php"
+                       f"?subid={d['subid']}&revid={d['revid']}")
+            cands.append({
+                "source": "AVSubtitles",
+                "name": d["name"] or f"{query} - Chinese",
+                "lang": _detect_zh_script(d["preview"]),
+                "lang_explicit": True,
+                "ext": d["ext"],
+                "url": (f"{AVSUB_BASE}/download_sub.php"
+                        f"?subid={d['subid']}&revid={d['revid']}"),
+                "pre_url": pre_url,
+                "pre_referer": detail_url,
+                "referer": pre_url,
+                "duration": d["duration"],
+            })
+    return cands, None
+
+
+def maybe_unzip(raw: bytes, default_ext: str):
+    """下载内容若是 ZIP（AVSubtitles 等站），取出其中的字幕文件。"""
+    if raw[:4] != b"PK\x03\x04":
+        return raw, default_ext
+    try:
+        z = zipfile.ZipFile(io.BytesIO(raw))
+    except Exception:
+        return raw, default_ext
+    members = [i for i in z.infolist() if not i.is_dir() and i.file_size <= 20 * 1024 * 1024]
+    subs = [i for i in members
+            if i.filename.rsplit(".", 1)[-1].lower() in ("srt", "ass", "ssa")]
+    if not subs:
+        return raw, default_ext
+    subs.sort(key=lambda i: (i.filename.rsplit(".", 1)[-1].lower() != "srt",
+                             -i.file_size))
+    pick = subs[0]
+    ext = pick.filename.rsplit(".", 1)[-1].lower()
+    if ext == "ssa":
+        ext = "ass"
+    try:
+        return z.read(pick.filename), ext
+    except Exception:
+        return raw, default_ext
+
+
 def score_items(items, query, code, vdur):
     want = norm_code(code or query)
     for it in items:
@@ -1058,6 +1212,11 @@ def process_video(video_path, opt, http):
         items += it
         if e:
             errs.append(e)
+    if "avsubtitles" in srcs:
+        it, e = avsubtitles_search(http, query)
+        items += it
+        if e:
+            errs.append(e)
 
     # 非中文候选提前剔除：只保留简中/繁中（内容语种在下载后还会再验一道）
     zh_items = [it for it in items if it.get("lang") in ("zh-CN", "zh-TW")]
@@ -1092,6 +1251,8 @@ def process_video(video_path, opt, http):
         c for c in items if not opt.min_score or c["score"] >= opt.min_score][:max(opt.tries, opt.keep * 4)]
     for cand in pool:
         try:
+            if cand.get("pre_url"):
+                http.get(cand["pre_url"], referer=cand.get("pre_referer"))
             raw = http.get(cand["url"], referer=cand.get("referer"))
         except Exception as e:
             tried.append(f"{cand['source']} 下载失败: {e}")
@@ -1099,7 +1260,8 @@ def process_video(video_path, opt, http):
         if not raw:
             tried.append(f"{cand['source']} 内容为空")
             continue
-        srt, enc = to_srt(raw, cand["ext"])
+        raw, ext = maybe_unzip(raw, cand["ext"])
+        srt, enc = to_srt(raw, ext)
         srt, ncues = normalize_srt(srt)
         if ncues == 0:
             tried.append(f"{cand['source']} 解析不出字幕条目")
@@ -1193,7 +1355,7 @@ def main(argv=None):
     ap.add_argument("-f", "--overwrite", action="store_true", help="覆盖已存在的字幕")
     ap.add_argument("-j", "--jobs", type=int, default=4, help="并发处理数（默认 4）")
     ap.add_argument("--source", default="xunlei",
-                    help="字幕源，逗号分隔：xunlei / subtitlecat / javzimu / aiyi1（默认只用迅雷，"
+                    help="字幕源，逗号分隔：xunlei / subtitlecat / javzimu / aiyi1 / avsubtitles（默认只用迅雷，"
                          "SubtitleCat 在国内经常超时，批量时很慢）")
     ap.add_argument("--prefer-langs", default="zh-CN,zh-TW", help="语言优先顺序")
     ap.add_argument("--tries", type=int, default=3, help="每个视频最多尝试几个候选（默认 3）")

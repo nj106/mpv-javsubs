@@ -12,8 +12,8 @@ services:
       - JAVSUBS_PROXY=${PROXY_URL}
       - SCAN_DIR=/data
       - STATE_DIR=/state
-      - INTERVAL=${INTERVAL:-1800}
-      - SOURCES=xunlei,subtitlecat,javzimu,aiyi1
+      - INTERVAL=${INTERVAL:-3600}
+      - SOURCES=xunlei,subtitlecat,javzimu,aiyi1,avsubtitles
       - PREFER_LANGS=zh-CN,zh-TW
       - JOBS=2
       - MIN_SCORE=90

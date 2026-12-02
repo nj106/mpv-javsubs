@@ -817,6 +817,12 @@ def score_items(items, query, code, vdur):
     return items
 
 
+def size_bonus(nbytes):
+    """字幕文件大小加分（下载后按最终 SRT 大小计）：20KB 以下 0 分，
+    之后每多 10KB 加 1 分，上限 +15。只影响最终排名，不参与 90 分门槛判定。"""
+    return min(15, max(0, int((nbytes / 1024.0 - 20) / 10)))
+
+
 # ----------------------------------------------------------------------------
 # 字幕处理
 # ----------------------------------------------------------------------------
@@ -935,7 +941,7 @@ def normalize_srt(text: str):
 
 
 def quality_problem(text: str):
-    """内容可用性检查：损坏的乱码 / 误判成中文的日文字幕。返回原因或 None。"""
+    """内容可用性检查：损坏的乱码 / 非中文内容。返回原因或 None。"""
     if not text or not text.strip():
         return "空文件"
     bad = text.count("\ufffd")
@@ -943,8 +949,16 @@ def quality_problem(text: str):
         return f"内容损坏（{bad} 处乱码）"
     han = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
     kana = sum(1 for c in text if "\u3040" <= c <= "\u30ff")
+    hangul = sum(1 for c in text if "\uac00" <= c <= "\ud7a3")
+    latin = sum(1 for c in text if "a" <= c.lower() <= "z")
+    if han < 30:
+        return f"非中文内容（汉字仅 {han}）"
     if kana > 200 and kana > han:
         return f"疑似日文（假名 {kana} / 汉字 {han}）"
+    if hangul > han:
+        return f"疑似韩文（谚文 {hangul} / 汉字 {han}）"
+    if latin > han * 4 and han < 300:
+        return f"疑似英文（拉丁字母 {latin} / 汉字 {han}）"
     return None
 
 
@@ -1022,6 +1036,12 @@ def process_video(video_path, opt, http):
         if e:
             errs.append(e)
 
+    # 非中文候选提前剔除：只保留简中/繁中（内容语种在下载后还会再验一道）
+    zh_items = [it for it in items if it.get("lang") in ("zh-CN", "zh-TW")]
+    if len(zh_items) < len(items):
+        errs.append(f"非中文候选已剔除 {len(items) - len(zh_items)} 条")
+    items = zh_items
+
     if not items:
         res["status"] = "FAIL"
         res["detail"] = "未找到字幕" + (f"（{'; '.join(errs)}）" if errs else "")
@@ -1041,9 +1061,10 @@ def process_video(video_path, opt, http):
                          f" score={best['score']} {best['dur_match']}] 共 {len(items)} 条候选")
         return res
 
-    # 逐个候选尝试，坏的就换下一个（迅雷上确有源头就损坏的文件）
-    # --keep N>1：按分数保留前 N 个可用且大小不同的字幕，命名 <视频名>1/2/3.srt
-    tried, saved, sizes = [], [], set()
+    # 逐个候选尝试下载并质检，坏的就换下一个（迅雷上确有源头就损坏的文件）
+    # 大小去重：最终文件大小相同只保留原分最高的一份；最终排名 = 原分 + 大小加分
+    # --keep N>1：保留前 N 份，命名 <视频名>.srt、<视频名>1.srt、<视频名>2.srt…
+    tried, valid = [], []
     pool = items[:opt.tries] if opt.keep <= 1 else [
         c for c in items if not opt.min_score or c["score"] >= opt.min_score][:max(opt.tries, opt.keep * 4)]
     for cand in pool:
@@ -1064,33 +1085,40 @@ def process_video(video_path, opt, http):
         if prob:
             tried.append(f"{cand['source']} {prob}")
             continue
+        data = b"\xef\xbb\xbf" + srt.encode("utf-8") if opt.bom else srt.encode("utf-8")
+        valid.append((cand, data, enc, ncues, srt))
+        if len({len(d) for _, d, _, _, _ in valid}) >= max(opt.keep, 1):
+            break
 
-        # 写字幕
-        out_dir = opt.out_dir or os.path.dirname(video_path)
-        if out_dir and not os.path.isdir(out_dir):
-            os.makedirs(out_dir, exist_ok=True)
-        if opt.bom:
-            data = b"\xef\xbb\xbf" + srt.encode("utf-8")
-        else:
-            data = srt.encode("utf-8")
+    # 大小去重（valid 已按原分降序，同大小首个即最高分），再按 原分+大小加分 定最终排名
+    by_size = {}
+    for cand, data, enc, ncues, srt in valid:
+        if len(data) in by_size:
+            tried.append(f"{cand['source']} 与更高分字幕大小相同，去重")
+            continue
+        by_size[len(data)] = (cand, data, enc, ncues, srt)
+    ranked = sorted(by_size.values(),
+                    key=lambda v: -(v[0]["score"] + size_bonus(len(v[1]))))
+    chosen = ranked[:max(opt.keep, 1)]
+
+    saved = []
+    out_dir = opt.out_dir or os.path.dirname(video_path)
+    if out_dir and not os.path.isdir(out_dir):
+        os.makedirs(out_dir, exist_ok=True)
+    for rank, (cand, data, enc, ncues, srt) in enumerate(chosen):
         if opt.keep > 1:
-            if len(data) in sizes:
-                tried.append(f"{cand['source']} 与已保存字幕大小相同，去重")
-                continue
-            sizes.add(len(data))
-            out_path = os.path.join(out_dir, f"{numbered_stem(stem, len(saved) + 1)}.srt")
+            out_name = f"{stem}.srt" if rank == 0 else f"{numbered_stem(stem, rank)}.srt"
         else:
             suffix = f".{cand['lang']}" if opt.tag_lang else ""
-            out_path = os.path.join(out_dir, f"{stem}{suffix}.srt")
+            out_name = f"{stem}{suffix}.srt"
+        out_path = os.path.join(out_dir, out_name)
         with open(out_path, "wb") as f:
             f.write(data)
-
         han = sum(1 for c in srt if "\u4e00" <= c <= "\u9fff")
+        bonus = size_bonus(len(data))
         saved.append((out_path, f"{cand['source']} {cand['ext'].upper()} {cand['lang']} "
-                                f"score={cand['score']} {cand['dur_match']} "
-                                f"{han}汉字 {ncues}条 源编码={enc}"))
-        if len(saved) >= max(opt.keep, 1):
-            break
+                                f"score={cand['score'] + bonus}(原{cand['score']}+大小{bonus}) "
+                                f"{cand['dur_match']} {han}汉字 {ncues}条 源编码={enc}"))
 
     if saved:
         res["status"] = "OK"
@@ -1151,7 +1179,7 @@ def main(argv=None):
     ap.add_argument("--prefer-langs", default="zh-CN,zh-TW", help="语言优先顺序")
     ap.add_argument("--tries", type=int, default=3, help="每个视频最多尝试几个候选（默认 3）")
     ap.add_argument("--keep", type=int, default=1,
-                    help="保留分数最高的前 N 个可用字幕（大小相同去重），命名 <视频名>1.srt…（默认 1）")
+                    help="保留最终排名最高的前 N 个可用字幕（同大小去重取原分最高），命名 <视频名>.srt、<视频名>1.srt…（默认 1）")
     ap.add_argument("--min-score", type=int, default=0, help="低于该分数视为无匹配")
     ap.add_argument("--tag-lang", action="store_true", help="文件名带语言标记：<视频>.zh-CN.srt")
     ap.add_argument("--bom", action="store_true", help="输出带 UTF-8 BOM（部分老播放器需要）")

@@ -423,5 +423,93 @@ class DispatchTest(unittest.TestCase):
         self.assertIn("JAV字幕", res["detail"])
 
 
+# ----------------------------------------------------------------------------
+# process_video：命名 / 大小去重 / 大小加分 / 非中文剔除
+# ----------------------------------------------------------------------------
+def _make_srt(n_cues, line="这是中文台词内容用于测试字幕"):
+    blocks = []
+    for i in range(n_cues):
+        s = i * 2
+        blocks.append(
+            f"{i + 1}\n00:{s // 60:02d}:{s % 60:02d},000 --> "
+            f"00:{(s + 1) // 60:02d}:{(s + 1) % 60:02d},000\n{line}\n")
+    return ("\n".join(blocks)).encode("utf-8")
+
+
+def _cand(name, lang, explicit, url):
+    return {"source": "JAV字幕", "name": name, "lang": lang,
+            "lang_explicit": explicit, "ext": "srt", "url": url,
+            "duration": None, "referer": "https://javzimu.com/"}
+
+
+class ProcessVideoTest(unittest.TestCase):
+    def _run(self, cands, routes, video_name="ABC-123.mp4", keep=3):
+        orig = cli.javzimu_search
+        cli.javzimu_search = lambda http, q: ([dict(c) for c in cands], None)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                video = os.path.join(d, video_name)
+                open(video, "wb").close()
+                opt = types.SimpleNamespace(
+                    out_dir=None, tag_lang=False, keep=keep, overwrite=False,
+                    no_duration=True, source="javzimu",
+                    prefer_langs=["zh-CN", "zh-TW"], probe_limit=6,
+                    min_score=90, dry_run=False, tries=3, bom=False, verbose=0)
+                res = cli.process_video(video, opt, FakeHttp(routes))
+                files = {f: open(os.path.join(d, f), "rb").read()
+                         for f in sorted(os.listdir(d)) if f.endswith(".srt")}
+                return res, files
+        finally:
+            cli.javzimu_search = orig
+
+    def test_naming_dedupe_and_size_bonus(self):
+        small = _make_srt(10)                       # ~0.6KB，大小加分 0
+        big = _make_srt(2200)                       # ~100KB，大小加分 7
+        a = _cand("ABC-123 简体.srt", "zh-CN", True, "https://x/a.srt")    # 原分 106
+        b = _cand("ABC-123 繁体.srt", "zh-TW", True, "https://x/b.srt")    # 原分 98，与 A 同大小
+        c = _cand("ABC-123.srt", "zh-CN", False, "https://x/c.srt")        # 原分 100 + 大小 7 = 107
+        res, files = self._run([a, b, c], {
+            "https://x/a.srt": small, "https://x/b.srt": small,
+            "https://x/c.srt": big})
+        self.assertEqual(res["status"], "OK")
+        # 数字结尾的视频名：最高分 <名>.srt，其次 <名>-1.srt；B 与 A 同大小被去重
+        self.assertEqual(sorted(files), ["ABC-123-1.srt", "ABC-123.srt"])
+        self.assertEqual(files["ABC-123.srt"], cli.normalize_srt(
+            big.decode())[0].encode())              # C 靠大小加分反超 A 排第一
+        self.assertEqual(files["ABC-123-1.srt"], cli.normalize_srt(
+            small.decode())[0].encode())
+        bonus = cli.size_bonus(len(cli.normalize_srt(big.decode())[0].encode()))
+        self.assertGreater(bonus, 6)  # 足以让 C（原分 100）反超 A（原分 106）
+        self.assertIn(f"score={100 + bonus}(原100+大小{bonus})", res["detail"])
+
+    def test_non_chinese_candidate_filtered(self):
+        en = _cand("ABC-123 English.srt", "en", True, "https://x/en.srt")
+        res, files = self._run([en], {"https://x/en.srt": _make_srt(10)})
+        self.assertEqual(res["status"], "FAIL")
+        self.assertIn("非中文候选已剔除", res["detail"])
+        self.assertEqual(files, {})
+
+    def test_non_chinese_content_rejected(self):
+        fake = _cand("ABC-123 简体.srt", "zh-CN", True, "https://x/f.srt")
+        english = _make_srt(10, line="This is an English subtitle line")
+        res, files = self._run([fake], {"https://x/f.srt": english})
+        self.assertEqual(res["status"], "FAIL")
+        self.assertIn("非中文内容", res["detail"])
+        self.assertEqual(files, {})
+
+    def test_quality_problem_languages(self):
+        self.assertIsNone(cli.quality_problem("这是中文台词" * 20))
+        self.assertIn("非中文", cli.quality_problem("hello world this is english"))
+        self.assertIn("日文", cli.quality_problem("あ" * 300 + "漢" * 100))
+        self.assertIn("韩文", cli.quality_problem("한" * 100 + "漢" * 50))
+
+    def test_size_bonus(self):
+        self.assertEqual(cli.size_bonus(10 * 1024), 0)
+        self.assertEqual(cli.size_bonus(50 * 1024), 3)
+        self.assertEqual(cli.size_bonus(80 * 1024), 6)
+        self.assertEqual(cli.size_bonus(110 * 1024), 9)
+        self.assertEqual(cli.size_bonus(500 * 1024), 15)
+
+
 if __name__ == "__main__":
     unittest.main()

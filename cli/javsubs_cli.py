@@ -20,6 +20,7 @@ javsubs-cli —— 批量下载文件夹内视频对应的中文字幕（srt）
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -345,6 +346,24 @@ class Http:
         with self.opener.open(req, timeout=self.timeout) as r:
             return r.read()
 
+    def post_json(self, url: str, payload, referer=None):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "User-Agent": UA,
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Accept": "*/*",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        if referer:
+            req.add_header("Referer", referer)
+            req.add_header("Origin", referer.rstrip("/"))
+        with self.opener.open(req, timeout=self.timeout) as r:
+            return r.read()
+
 
 # ----------------------------------------------------------------------------
 # 字幕源
@@ -451,7 +470,10 @@ def subtitlecat_search(http: Http, query: str, prefer_langs, probe_limit=6):
 # ----------------------------------------------------------------------------
 # JAV字幕（javzimu.com）
 # ----------------------------------------------------------------------------
-_JAVZIMU_VERIFY = threading.Event()  # 触发人机验证后本进程内熔断，后续不再请求该站
+_JAVZIMU_VERIFY = threading.Event()  # Turnstile 或多次验证失败后本进程内熔断
+_JAVZIMU_LOCK = threading.Lock()     # 串行化验证码求解，避免并发重复验证
+_JAVZIMU_QUOTA = {"remaining": 0}    # 验证通过后服务端按出口 IP 给的搜索配额
+_JAVZIMU_FAILS = {"n": 0}            # 连续验证失败次数，达 2 次熔断
 
 
 def _guess_lang(text):
@@ -464,19 +486,38 @@ def _guess_lang(text):
     return "zh-CN", False
 
 
-def _javzimu_needs_verify(data):
+def _javzimu_gate(data):
+    """识别搜索响应的人机门：'captcha'（SVG 图片验证码，可自动过）/
+    'turnstile'（令牌验证，无法自动过）/ None。"""
     if not isinstance(data, dict):
-        return False
-    if data.get("turnstile_required") or data.get("captcha_required") or data.get("captcha_blocked"):
-        return True
+        return None
+    if data.get("captcha_blocked"):
+        return "turnstile"
+    if data.get("captcha_required"):
+        return "captcha"
+    if data.get("turnstile_required"):
+        return "turnstile"
     blob = " ".join(str(data.get(k) or "") for k in ("code", "error", "result")).lower()
-    return any(k in blob for k in ("turnstile", "captcha", "verification", "人机验证", "验证码"))
+    if "captcha" in blob or "验证码" in blob:
+        return "captcha"
+    if any(k in blob for k in ("turnstile", "verification", "人机验证")):
+        return "turnstile"
+    return None
+
+
+def parse_javzimu_captcha(svg_text):
+    """从验证码 SVG 提取答案：<text> 字符按 x 坐标排序拼接（字符在 SVG 里是明文）。"""
+    pairs = re.findall(r'<text[^>]*\bx="([\d.]+)"[^>]*>([^<]+)</text>', svg_text or "")
+    pairs.sort(key=lambda p: float(p[0]))
+    return "".join(t.strip() for _, t in pairs)
 
 
 def parse_javzimu_search(data, query):
-    """解析 javzimu 搜索 JSON → (items, err)。纯解析；命中人机验证时置熔断。"""
-    if _javzimu_needs_verify(data):
-        _JAVZIMU_VERIFY.set()
+    """解析 javzimu 搜索 JSON → (items, err)。纯解析，不碰熔断状态。"""
+    gate = _javzimu_gate(data)
+    if gate == "captcha":
+        return [], "JAV字幕 需要验证码"
+    if gate == "turnstile":
         return [], "JAV字幕 需要人机验证"
     want = norm_code(extract_code(query) or query)
     items = []
@@ -499,7 +540,10 @@ def parse_javzimu_search(data, query):
             params["_ts"] = it["_ts"]
         if it.get("_sig") not in (None, ""):
             params["_sig"] = it["_sig"]
-        lang, explicit = _guess_lang(name)
+        langs = it.get("languages") or []
+        langnote = "/".join(langs) if isinstance(langs, list) else str(langs)
+        lang, explicit = _guess_lang(langnote or name)
+        dur = it.get("duration")
         items.append({
             "source": "JAV字幕",
             "name": name,
@@ -507,32 +551,88 @@ def parse_javzimu_search(data, query):
             "lang_explicit": explicit,
             "ext": ext,
             "url": f"{JAVZIMU_BASE}/api/download?" + urllib.parse.urlencode(params),
-            "duration": None,  # 接口 duration 单位未验证，不参与时长打分
+            "duration": dur / 1000.0 if isinstance(dur, (int, float)) and dur else None,
             "referer": JAVZIMU_BASE + "/",
         })
     return items, None
 
 
-def javzimu_search(http, query):
-    if _JAVZIMU_VERIFY.is_set():
-        return [], "JAV字幕 需要人机验证"
+def _javzimu_fetch(http, query):
+    """单次搜索请求 → (data, err)。403 的 JSON 也读出来交给解析层。"""
     url = f"{JAVZIMU_BASE}/api/search?name={urllib.parse.quote(query)}"
     try:
         raw = http.get(url, referer=JAVZIMU_BASE + "/")
     except urllib.error.HTTPError as e:
-        # 人机验证时站点回 403 + JSON，读出来交给解析层置熔断
         try:
-            data = json.loads(e.read().decode("utf-8", "replace"))
+            return json.loads(e.read().decode("utf-8", "replace")), None
         except Exception:
-            return [], f"JAV字幕 请求失败: {e}"
-        return parse_javzimu_search(data, query)
+            return None, f"JAV字幕 请求失败: {e}"
     except Exception as e:
-        return [], f"JAV字幕 请求失败: {e}"
+        return None, f"JAV字幕 请求失败: {e}"
     try:
-        data = json.loads(raw.decode("utf-8", "replace"))
+        return json.loads(raw.decode("utf-8", "replace")), None
     except Exception as e:
-        return [], f"JAV字幕 请求失败: {e}"
-    return parse_javzimu_search(data, query)
+        return None, f"JAV字幕 请求失败: {e}"
+
+
+def _javzimu_solve_captcha(http):
+    """取 SVG 验证码 → 解析答案 → 提交验证。成功则更新配额并返回 True。"""
+    try:
+        ch = json.loads(http.get(
+            f"{JAVZIMU_BASE}/api/captcha/challenge", referer=JAVZIMU_BASE + "/"
+        ).decode("utf-8", "replace"))
+        img = ch.get("image") or ""
+        svg = base64.b64decode(img.split(",", 1)[1]).decode("utf-8", "replace") if "," in img else ""
+        answer = parse_javzimu_captcha(svg)
+        if not ch.get("captchaId") or not answer:
+            return False
+        resp = json.loads(http.post_json(
+            f"{JAVZIMU_BASE}/api/captcha/verify",
+            {"captchaId": ch["captchaId"], "answer": answer},
+            referer=JAVZIMU_BASE + "/",
+        ).decode("utf-8", "replace"))
+    except Exception:
+        return False
+    if resp.get("success"):
+        _JAVZIMU_QUOTA["remaining"] = resp.get("remaining") or 5
+        _JAVZIMU_FAILS["n"] = 0
+        return True
+    if resp.get("captcha_blocked"):
+        _JAVZIMU_VERIFY.set()
+    return False
+
+
+def javzimu_search(http, query):
+    if _JAVZIMU_VERIFY.is_set():
+        return [], "JAV字幕 需要人机验证"
+    data, err = _javzimu_fetch(http, query)
+    if err:
+        return [], err
+    items, perr = parse_javzimu_search(data, query)
+    if perr != "JAV字幕 需要验证码":
+        if perr == "JAV字幕 需要人机验证":
+            _JAVZIMU_VERIFY.set()
+        elif _JAVZIMU_QUOTA["remaining"] > 0:
+            _JAVZIMU_QUOTA["remaining"] -= 1
+        return items, perr
+    # 图片验证码：串行求解后重试一次（验证状态按出口 IP 计，无需 Cookie）
+    with _JAVZIMU_LOCK:
+        if _JAVZIMU_VERIFY.is_set():
+            return [], "JAV字幕 需要人机验证"
+        if _JAVZIMU_QUOTA["remaining"] <= 0 and not _javzimu_solve_captcha(http):
+            _JAVZIMU_FAILS["n"] += 1
+            if _JAVZIMU_FAILS["n"] >= 2:
+                _JAVZIMU_VERIFY.set()
+            return [], "JAV字幕 验证码验证失败"
+    data, err = _javzimu_fetch(http, query)
+    if err:
+        return [], err
+    items, perr = parse_javzimu_search(data, query)
+    if perr == "JAV字幕 需要人机验证":
+        _JAVZIMU_VERIFY.set()
+    elif perr is None and _JAVZIMU_QUOTA["remaining"] > 0:
+        _JAVZIMU_QUOTA["remaining"] -= 1
+    return items, perr
 
 
 # ----------------------------------------------------------------------------

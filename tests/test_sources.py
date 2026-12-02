@@ -22,18 +22,29 @@ _spec.loader.exec_module(cli)
 
 
 class FakeHttp:
-    """按 URL 路由返回预置响应；值可以是 bytes 或要抛出的异常。"""
+    """按 URL 路由返回预置响应；值可以是 bytes、要抛出的异常，或列表（按序弹出）。"""
 
     def __init__(self, routes):
         self.routes = routes
         self.calls = []
+        self.posts = []
 
-    def get(self, url, referer=None):
-        self.calls.append(url)
+    def _next(self, url):
         r = self.routes[url]
+        if isinstance(r, list):
+            r = r.pop(0)
         if isinstance(r, Exception):
             raise r
         return r
+
+    def get(self, url, referer=None):
+        self.calls.append(url)
+        return self._next(url)
+
+    def post_json(self, url, payload, referer=None):
+        self.calls.append(url)
+        self.posts.append((url, payload))
+        return self._next(url)
 
 
 # ----------------------------------------------------------------------------
@@ -44,13 +55,13 @@ JAVZIMU_OK = {
     "result": "ok",
     "remaining": 3,
     "data": [
-        {"cid": "abc1", "ext": "srt", "name": "MDON-082 简体中文.srt",
-         "duration": 4620, "_ts": 1700000000, "_sig": "sig1"},
-        {"cid": "abc2", "ext": "ass", "name": "MDON-082 繁體中文.ass",
-         "duration": 4620, "_ts": 1700000000, "_sig": "sig2"},
+        {"cid": "abc1", "ext": "srt", "name": "MDON-082-zh-CN.srt",
+         "duration": 4617000, "languages": ["简体"], "_ts": 1700000000, "_sig": "sig1"},
+        {"cid": "abc2", "ext": "ass", "name": "MDON-082-zh-TW.ass",
+         "duration": 4617000, "languages": ["繁体"], "_ts": 1700000000, "_sig": "sig2"},
         {"cid": "abc3", "ext": "srt", "name": "SSNI-497 简体.srt",
-         "duration": 7200, "_ts": 1, "_sig": "sig3"},
-        {"cid": "abc4", "ext": "srt", "name": "MDON-082.srt", "duration": 4620},
+         "duration": 7200000, "languages": ["简体"], "_ts": 1, "_sig": "sig3"},
+        {"cid": "abc4", "ext": "srt", "name": "MDON-082.srt", "duration": 4617000},
     ],
 }
 
@@ -58,13 +69,43 @@ JAVZIMU_OK = {
 JAVZIMU_CAPTCHA = {"error": "Search verification required.",
                    "captcha_required": True, "remaining": 0}
 
+# 验证码 SVG 夹具：<text> 字符明文、x 坐标乱序，答案应为 KVFMD
+JAVZIMU_CAPTCHA_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="150" height="50">'
+    '<rect width="100%" height="100%" fill="#eef2f7"/>'
+    '<circle cx="3" cy="5" r="1" fill="#d9f99d"/>'
+    '<text x="90" y="33">M</text><text x="18" y="35">K</text>'
+    '<text x="117" y="30">D</text><text x="42" y="31">V</text>'
+    '<text x="67" y="34">F</text></svg>'
+)
+
+
+def _javzimu_challenge_body():
+    import base64
+    return json.dumps({
+        "captchaId": "test-captcha-id",
+        "image": "data:image/svg+xml;base64," + base64.b64encode(
+            JAVZIMU_CAPTCHA_SVG.encode()).decode(),
+        "expires_in": 300000,
+    }).encode()
+
+
+def _javzimu_403():
+    return urllib.error.HTTPError(
+        "https://javzimu.com/api/search", 403, "Forbidden", None,
+        io.BytesIO(json.dumps(JAVZIMU_CAPTCHA).encode()))
+
 
 class JavzimuParseTest(unittest.TestCase):
     def setUp(self):
         cli._JAVZIMU_VERIFY.clear()
+        cli._JAVZIMU_QUOTA["remaining"] = 0
+        cli._JAVZIMU_FAILS["n"] = 0
 
     def tearDown(self):
         cli._JAVZIMU_VERIFY.clear()
+        cli._JAVZIMU_QUOTA["remaining"] = 0
+        cli._JAVZIMU_FAILS["n"] = 0
 
     def test_parse_filters_and_languages(self):
         items, err = cli.parse_javzimu_search(JAVZIMU_OK, "MDON-082")
@@ -77,7 +118,7 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertEqual(cn["lang"], "zh-CN")
         self.assertTrue(cn["lang_explicit"])
         self.assertEqual(cn["ext"], "srt")
-        self.assertIsNone(cn["duration"])
+        self.assertEqual(cn["duration"], 4617.0)  # 接口毫秒 → 秒
         self.assertEqual(cn["referer"], "https://javzimu.com/")
         self.assertIn("_ts=1700000000", cn["url"])
         self.assertIn("_sig=sig1", cn["url"])
@@ -94,27 +135,70 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertNotIn("_ts=", plain["url"])
         self.assertNotIn("_sig=", plain["url"])
 
-    def test_parse_turnstile_trips_breaker(self):
+    def test_parse_gate_errors(self):
         items, err = cli.parse_javzimu_search(
             {"turnstile_required": True, "data": []}, "MDON-082")
-        self.assertEqual(items, [])
-        self.assertEqual(err, "JAV字幕 需要人机验证")
-        self.assertTrue(cli._JAVZIMU_VERIFY.is_set())
+        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        self.assertFalse(cli._JAVZIMU_VERIFY.is_set())  # 熔断由搜索层置，解析层不碰
 
-    def test_search_circuit_breaker_no_second_request(self):
-        body = json.dumps(JAVZIMU_CAPTCHA).encode()
-        http_err = urllib.error.HTTPError(
-            "https://javzimu.com/api/search", 403, "Forbidden", None, io.BytesIO(body))
+        items, err = cli.parse_javzimu_search(JAVZIMU_CAPTCHA, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 需要验证码"))
+
+    def test_parse_captcha_svg(self):
+        self.assertEqual(cli.parse_javzimu_captcha(JAVZIMU_CAPTCHA_SVG), "KVFMD")
+        self.assertEqual(cli.parse_javzimu_captcha("<svg></svg>"), "")
+
+    def test_search_solves_captcha_then_retries(self):
+        search_url = "https://javzimu.com/api/search?name=MDON-082"
         http = FakeHttp({
-            "https://javzimu.com/api/search?name=MDON-082": http_err,
+            search_url: [_javzimu_403(), json.dumps(JAVZIMU_OK).encode()],
+            "https://javzimu.com/api/captcha/challenge": _javzimu_challenge_body(),
+            "https://javzimu.com/api/captcha/verify":
+                json.dumps({"success": True, "remaining": 5}).encode(),
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(http.posts, [(
+            "https://javzimu.com/api/captcha/verify",
+            {"captchaId": "test-captcha-id", "answer": "KVFMD"})])
+        self.assertEqual(cli._JAVZIMU_QUOTA["remaining"], 4)  # 5 - 本次搜索 1
+
+    def test_search_turnstile_breaker(self):
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082":
+                json.dumps({"turnstile_required": True, "data": []}).encode(),
         })
         items, err = cli.javzimu_search(http, "MDON-082")
         self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
-        self.assertEqual(len(http.calls), 1)
+        self.assertTrue(cli._JAVZIMU_VERIFY.is_set())
 
         items, err = cli.javzimu_search(http, "SSNI-497")  # 熔断后不再发请求
         self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
         self.assertEqual(len(http.calls), 1)
+
+    def test_search_verify_fail_twice_breaker(self):
+        search_url = "https://javzimu.com/api/search?name=MDON-082"
+        http = FakeHttp({
+            search_url: [_javzimu_403(), _javzimu_403()],
+            "https://javzimu.com/api/captcha/challenge": [
+                _javzimu_challenge_body(), _javzimu_challenge_body()],
+            "https://javzimu.com/api/captcha/verify": [
+                json.dumps({"success": False, "refresh": True}).encode(),
+                json.dumps({"success": False, "refresh": True}).encode()],
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 验证码验证失败"))
+        self.assertFalse(cli._JAVZIMU_VERIFY.is_set())
+
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 验证码验证失败"))
+        self.assertTrue(cli._JAVZIMU_VERIFY.is_set())
+
+        calls = len(http.calls)
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        self.assertEqual(len(http.calls), calls)
 
     def test_search_ok_roundtrip(self):
         http = FakeHttp({

@@ -1169,6 +1169,11 @@ def find_existing(video_path, out_dir, tag_lang, keep=1):
     return [p] if os.path.isfile(p) else []
 
 
+def is_uc_name(name):
+    """文件名含 -UC 标记（如 ABC-123-UC.mp4、ABC-123-UC-4K.mp4）：无需下载字幕。"""
+    return bool(re.search(r"-UC(?![A-Z0-9])", name, re.I))
+
+
 def process_video(video_path, opt, http):
     name = os.path.basename(video_path)
     stem = os.path.splitext(name)[0]
@@ -1179,6 +1184,11 @@ def process_video(video_path, opt, http):
     if not query:
         res["status"] = "FAIL"
         res["detail"] = "无法从文件名得到关键词"
+        return res
+
+    if is_uc_name(name):
+        res["status"] = "SKIP"
+        res["detail"] = "文件名含 -UC，跳过字幕下载"
         return res
 
     existing = find_existing(video_path, opt.out_dir, opt.tag_lang, opt.keep)

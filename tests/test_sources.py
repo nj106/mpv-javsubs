@@ -680,3 +680,29 @@ class AvsubtitlesTest(unittest.TestCase):
         self.assertEqual(res["status"], "OK")
         self.assertLess(fake.calls.index(pre), fake.calls.index(url))  # 先访问下载页再取文件
         self.assertIn("这是中文台词内容用于测试字幕".encode("utf-8"), content)
+
+
+# ----------------------------------------------------------------------------
+# -UC 文件名跳过（机主 2026-12-02 要求）
+# ----------------------------------------------------------------------------
+class UcSkipTest(unittest.TestCase):
+    def test_is_uc_name(self):
+        self.assertTrue(cli.is_uc_name("ABC-123-UC.mp4"))
+        self.assertTrue(cli.is_uc_name("ABC-123-UC-4K.mp4"))
+        self.assertTrue(cli.is_uc_name("abc-123-uc.mkv"))
+        self.assertFalse(cli.is_uc_name("ABC-123.mp4"))
+        self.assertFalse(cli.is_uc_name("ABC-123-UCA.mp4"))   # -UC 后接字母不算标记
+        self.assertFalse(cli.is_uc_name("LUC-123.mp4"))
+
+    def test_process_video_skips_uc(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = os.path.join(d, "ABC-123-UC.mp4")
+            open(video, "wb").close()
+            opt = types.SimpleNamespace(
+                out_dir=None, tag_lang=False, keep=3, overwrite=False,
+                no_duration=True, source="javzimu",
+                prefer_langs=["zh-CN", "zh-TW"], probe_limit=6,
+                min_score=90, dry_run=False, tries=3, bom=False, verbose=0)
+            res = cli.process_video(video, opt, FakeHttp({}))  # 调源即 KeyError
+        self.assertEqual(res["status"], "SKIP")
+        self.assertIn("-UC", res["detail"])

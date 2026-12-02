@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """javsubs 定时运行器：每 INTERVAL 秒扫描 SCAN_DIR，用 javsubs-cli 下载同名 .srt，
 新出现的未命中通过 Pushover 汇总推送（同一文件只推一次）。"""
-import json, os, subprocess, sys, time, urllib.parse, urllib.request
+import json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 
 SCAN_DIR = os.environ.get("SCAN_DIR", "/data")
 INTERVAL = int(os.environ.get("INTERVAL", "3600"))
@@ -22,6 +22,7 @@ VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".mov", ".ts", ".
               ".rmvb", ".mpg", ".mpeg", ".m4v", ".vob", ".asf", ".ogv", ".divx", ".3gp",
               ".rm", ".f4v", ".mts"}
 PARTIAL_SUFFIX = (".!qb", ".part", ".aria2", ".tmp", ".crdownload", ".!ut", ".bc!")
+UC_RE = re.compile(r"-UC(?![A-Z0-9])", re.I)  # 文件名含 -UC（如 ABC-123-UC.mp4）跳过字幕下载
 PO_TOKEN = os.environ.get("PUSHOVER_TOKEN", "")
 PO_USER = os.environ.get("PUSHOVER_USER", "")
 PO_DEVICE = os.environ.get("PUSHOVER_DEVICE", "")
@@ -75,13 +76,16 @@ def save_seen(seen):
 
 def finished_videos():
     """只挑下载完成且不小于 MIN_SIZE_MB 的视频：跳过 qB 等未完成后缀、旁边有未完成标记的、最近 STABLE_MIN 分钟内还在变的。"""
-    out, skipped, small = [], 0, 0
+    out, skipped, small, uc = [], 0, 0, 0
     now = time.time()
     for root, _, files in os.walk(SCAN_DIR):
         low = {f.lower() for f in files}
         for f in files:
             fl = f.lower()
             if os.path.splitext(fl)[1] not in VIDEO_EXTS:
+                continue
+            if UC_RE.search(f):
+                uc += 1
                 continue
             if any(fl + s in low for s in PARTIAL_SUFFIX):
                 skipped += 1
@@ -97,12 +101,14 @@ def finished_videos():
             except OSError:
                 continue
             out.append(fp)
-    return out, skipped, small
+    return out, skipped, small, uc
 
 
 def run_once():
     report = os.path.join(STATE, "last.json")
-    vids, skipped, small = finished_videos()
+    vids, skipped, small, uc = finished_videos()
+    if uc:
+        log("跳过 -UC 视频（无需字幕）", uc, "个")
     if skipped:
         log("跳过未下载完成的视频", skipped, "个")
     if small:

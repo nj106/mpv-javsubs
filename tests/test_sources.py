@@ -101,11 +101,15 @@ class JavzimuParseTest(unittest.TestCase):
         cli._JAVZIMU_VERIFY.clear()
         cli._JAVZIMU_QUOTA["remaining"] = 0
         cli._JAVZIMU_FAILS["n"] = 0
+        cli._JAVZIMU_LAST["t"] = 0.0
+        cli._JAVZIMU_MIN_INTERVAL = 0.0  # 测试里关掉节流等待
 
     def tearDown(self):
         cli._JAVZIMU_VERIFY.clear()
         cli._JAVZIMU_QUOTA["remaining"] = 0
         cli._JAVZIMU_FAILS["n"] = 0
+        cli._JAVZIMU_LAST["t"] = 0.0
+        cli._JAVZIMU_MIN_INTERVAL = 6.5
 
     def test_parse_filters_and_languages(self):
         items, err = cli.parse_javzimu_search(JAVZIMU_OK, "MDON-082")
@@ -199,6 +203,31 @@ class JavzimuParseTest(unittest.TestCase):
         items, err = cli.javzimu_search(http, "MDON-082")
         self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
         self.assertEqual(len(http.calls), calls)
+
+    def test_search_rate_limited_breaker(self):
+        http_err = urllib.error.HTTPError(
+            "https://javzimu.com/api/search", 429, "Too Many Requests", None,
+            io.BytesIO(b'{"error":"rate limited"}'))
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082": http_err,
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 请求过频"))
+        self.assertTrue(cli._JAVZIMU_VERIFY.is_set())
+
+    def test_pace_waits_min_interval(self):
+        sleeps = []
+        orig_mono, orig_sleep = cli.time.monotonic, cli.time.sleep
+        cli.time.monotonic = lambda: 1002.0
+        cli.time.sleep = sleeps.append
+        try:
+            cli._JAVZIMU_MIN_INTERVAL = 6.5
+            cli._JAVZIMU_LAST["t"] = 1000.0
+            cli._javzimu_pace()
+        finally:
+            cli.time.monotonic, cli.time.sleep = orig_mono, orig_sleep
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 4.5, places=5)
 
     def test_search_ok_roundtrip(self):
         http = FakeHttp({

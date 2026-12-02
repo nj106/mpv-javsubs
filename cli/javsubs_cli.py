@@ -474,6 +474,8 @@ _JAVZIMU_VERIFY = threading.Event()  # Turnstile 或多次验证失败后本进�
 _JAVZIMU_LOCK = threading.Lock()     # 串行化验证码求解，避免并发重复验证
 _JAVZIMU_QUOTA = {"remaining": 0}    # 验证通过后服务端按出口 IP 给的搜索配额
 _JAVZIMU_FAILS = {"n": 0}            # 连续验证失败次数，达 2 次熔断
+_JAVZIMU_MIN_INTERVAL = 6.5          # 搜索最小间隔秒（站点限流 10 次/分，留余量）
+_JAVZIMU_LAST = {"t": 0.0}           # 上次搜索时刻（monotonic）
 
 
 def _guess_lang(text):
@@ -557,12 +559,24 @@ def parse_javzimu_search(data, query):
     return items, None
 
 
+def _javzimu_pace():
+    """搜索节流：与上次搜索间隔不足 _JAVZIMU_MIN_INTERVAL 秒则等待。"""
+    with _JAVZIMU_LOCK:
+        wait = _JAVZIMU_MIN_INTERVAL - (time.monotonic() - _JAVZIMU_LAST["t"])
+        if wait > 0:
+            time.sleep(wait)
+        _JAVZIMU_LAST["t"] = time.monotonic()
+
+
 def _javzimu_fetch(http, query):
     """单次搜索请求 → (data, err)。403 的 JSON 也读出来交给解析层。"""
+    _javzimu_pace()
     url = f"{JAVZIMU_BASE}/api/search?name={urllib.parse.quote(query)}"
     try:
         raw = http.get(url, referer=JAVZIMU_BASE + "/")
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            return None, "JAV字幕 请求过频"
         try:
             return json.loads(e.read().decode("utf-8", "replace")), None
         except Exception:
@@ -607,6 +621,8 @@ def javzimu_search(http, query):
         return [], "JAV字幕 需要人机验证"
     data, err = _javzimu_fetch(http, query)
     if err:
+        if err == "JAV字幕 请求过频":
+            _JAVZIMU_VERIFY.set()
         return [], err
     items, perr = parse_javzimu_search(data, query)
     if perr != "JAV字幕 需要验证码":
@@ -626,6 +642,8 @@ def javzimu_search(http, query):
             return [], "JAV字幕 验证码验证失败"
     data, err = _javzimu_fetch(http, query)
     if err:
+        if err == "JAV字幕 请求过频":
+            _JAVZIMU_VERIFY.set()
         return [], err
     items, perr = parse_javzimu_search(data, query)
     if perr == "JAV字幕 需要人机验证":

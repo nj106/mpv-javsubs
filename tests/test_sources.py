@@ -480,7 +480,7 @@ class ProcessVideoTest(unittest.TestCase):
         self.assertEqual(files["ABC-123.srt"], cli.normalize_srt(
             big.decode())[0].encode())              # C 靠大小加分反超 A 排第一
         self.assertEqual(files["ABC-123-1.srt"], cli.normalize_srt(
-            near.decode())[0].encode())             # A/D 相差 ≤0.3KB 只保留较大的 D，A、B 均去重
+            small.decode())[0].encode())            # A/D/B 大小两两相差 ≤0.3KB 只保留原分最高的 A
         bonus = cli.size_bonus(len(cli.normalize_srt(big.decode())[0].encode()))
         self.assertGreater(bonus, 6)  # 足以让 C（原分 100）反超 A（原分 106）
         self.assertIn(f"score={100 + bonus}(原100+大小{bonus})", res["detail"])
@@ -490,12 +490,14 @@ class ProcessVideoTest(unittest.TestCase):
             return ({"score": score}, b"x" * nbytes, "utf-8", 1, "")
         kept, dropped = cli._dedupe_by_size(
             [v(1000, 90), v(1200, 80), v(2000, 70), v(2308, 60)])
-        self.assertEqual(sorted(len(k[1]) for k in kept), [1200, 2000, 2308])
-        self.assertEqual(dropped, 1)                # 1000 与 1200 相差 200 ≤307 被去重
+        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 2000, 2308])
+        self.assertEqual(dropped, 1)                # 1200 与 1000 同组，保留原分高的 1000
         kept, _ = cli._dedupe_by_size([v(1000, 90), v(1307, 80)])
-        self.assertEqual([len(k[1]) for k in kept], [1307])   # 相差恰 307 → 只留最大
+        self.assertEqual([len(k[1]) for k in kept], [1000])   # 相差恰 307 → 同组取高分
         kept, _ = cli._dedupe_by_size([v(1000, 90), v(1308, 80)])
         self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 1308])  # 相差 308 → 都留
+        kept, _ = cli._dedupe_by_size([v(1000, 90), v(1250, 80), v(1500, 70)])
+        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 1500])  # 两两≤307 才同组，不链式合并
         kept, _ = cli._dedupe_by_size([v(1000, 80), v(1000, 90)])
         self.assertEqual(kept[0][0]["score"], 90)   # 同大小取原分最高
 

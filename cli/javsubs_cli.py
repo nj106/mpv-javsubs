@@ -827,15 +827,22 @@ _DEDUPE_TOLERANCE = 307  # 0.3KB：大小相差在此内视为同一字幕
 
 
 def _dedupe_by_size(valid):
-    """按大小聚类去重：大小相差 ≤0.3KB 视为同一字幕，只保留最大的一份
-    （大小完全相同时取原分最高）。valid 为 [(cand, data, enc, ncues, srt)]。
+    """按大小聚类去重：组内大小两两相差 ≤0.3KB 视为同一字幕，只保留原分最高的一份
+    （同分取较大者）。valid 为 [(cand, data, enc, ncues, srt)]。
     返回 (kept, dropped_count)。"""
-    ordered = sorted(valid, key=lambda v: (-len(v[1]), -v[0]["score"]))
-    kept = []
+    ordered = sorted(valid, key=lambda v: len(v[1]))
+    kept, cluster = [], []
+
+    def flush(cluster):
+        if cluster:
+            kept.append(max(cluster, key=lambda v: (v[0]["score"], len(v[1]))))
+
     for v in ordered:
-        if any(len(k[1]) - len(v[1]) <= _DEDUPE_TOLERANCE for k in kept):
-            continue
-        kept.append(v)
+        if cluster and len(v[1]) - len(cluster[0][1]) > _DEDUPE_TOLERANCE:
+            flush(cluster)
+            cluster = []
+        cluster.append(v)
+    flush(cluster)
     return kept, len(valid) - len(kept)
 
 
@@ -1078,7 +1085,7 @@ def process_video(video_path, opt, http):
         return res
 
     # 逐个候选尝试下载并质检，坏的就换下一个（迅雷上确有源头就损坏的文件）
-    # 大小去重：大小相差 ≤0.3KB 视为同一字幕，只保留最大的一份（同大小取原分最高）
+    # 大小去重：大小两两相差 ≤0.3KB 视为同一字幕，只保留原分最高的一份
     # 最终排名 = 原分 + 大小加分；--keep N>1 保留前 N 份，命名 <视频名>.srt、<视频名>1.srt…
     tried, valid = [], []
     pool = items[:opt.tries] if opt.keep <= 1 else [
@@ -1109,7 +1116,7 @@ def process_video(video_path, opt, http):
     # 大小去重后按 原分+大小加分 定最终排名
     kept, dropped = _dedupe_by_size(valid)
     if dropped:
-        tried.append(f"大小相近（≤0.3KB）去重 {dropped} 份，保留最大")
+        tried.append(f"大小相近（≤0.3KB）去重 {dropped} 份，保留最高分")
     ranked = sorted(kept, key=lambda v: -(v[0]["score"] + size_bonus(len(v[1]))))
     chosen = ranked[:max(opt.keep, 1)]
 

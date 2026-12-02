@@ -89,6 +89,9 @@ def main():
         ("hhd800.com@ABP-123_1080p.mp4", "ABP-123"),
         ("IPX001-4K.mkv", "IPX-001"),
         ("SSIS-001-C.mp4", "SSIS-001"),
+        ("hhd800.com@041925_001-1PON.mp4", "041925_001"),
+        ("4k688.com@092026-001-CARIB.mp4", "092026-001"),
+        ("053015_089.mp4", "053015_089"),
         ("Game.of.Thrones.S01E02.mkv", "Game.of.Thrones.S01E02"),
     ]
     for fn, want in cases:

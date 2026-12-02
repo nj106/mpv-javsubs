@@ -577,9 +577,17 @@ local function strip_brackets(s)
     return s
 end
 
--- 从标题里抽番号，如 abp-123 / SSNI497 / IPX-001-C
+-- 从标题里抽番号，如 abp-123 / SSNI497 / IPX-001-C；日期番号 041925_001-1PON → 041925_001
 local function extract_jav_code(s)
     local up = s:upper()
+    local da, db = up:find("%d%d%d%d%d%d[%-_]%d%d%d?%d?")
+    if da then
+        local prev = (da > 1) and up:sub(da - 1, da - 1) or ""
+        local nxt = up:sub(db + 1, db + 1)
+        if not prev:match("%d") and not nxt:match("%d") then
+            return up:sub(da, db)
+        end
+    end
     local pos = 1
     local fallback = nil
     while pos <= #up do

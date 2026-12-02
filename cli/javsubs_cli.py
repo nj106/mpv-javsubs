@@ -129,8 +129,12 @@ def strip_quality(s: str) -> str:
 
 
 def extract_code(s: str):
-    """从标题里抽番号：SSNI-497 / ssni497 / SSNI-497-C → SSNI-497"""
+    """从标题里抽番号：SSNI-497 / ssni497 / SSNI-497-C → SSNI-497；
+    日期番号 041925_001-1PON / 092026-001-CARIB → 041925_001 / 092026-001（剥站点后缀）"""
     up = s.upper()
+    m = re.search(r"(?<![0-9])(\d{6})[-_](\d{2,4})(?![0-9])", up)
+    if m:
+        return m.group(0)
     m = re.search(r"(?<![A-Z0-9])([A-Z]{2,5})-?(\d{2,5})(?![A-Z0-9])", up)
     if m:
         return f"{m.group(1)}-{m.group(2)}"

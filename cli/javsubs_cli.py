@@ -4,7 +4,7 @@
 javsubs-cli —— 批量下载文件夹内视频对应的中文字幕（srt）
 
 单文件、只用标准库，不依赖 mpv / ffmpeg。
-字幕源：迅雷字幕公开接口 + SubtitleCat 网页解析（与 mpv 脚本同一套逻辑）。
+字幕源：迅雷字幕公开接口 + SubtitleCat / JAV字幕 / 爱译网 网页解析（迅雷与 SubtitleCat 与 mpv 脚本同一套逻辑）。
 
 来源 / 致谢：
     PotPlayer 插件 PotplayerJavChineseSubs_subtitlecat（MIT）
@@ -26,6 +26,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +40,8 @@ VERSION = "1.0"
 
 XUNLEI_API = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
 SUBCAT_BASE = "https://www.subtitlecat.com"
+JAVZIMU_BASE = "https://javzimu.com"
+AIYI1_BASE = "https://www.aiyi1.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
@@ -377,6 +380,7 @@ def xunlei_search(http: Http, query: str):
             "ext": ext,
             "url": u,
             "duration": dur / 1000.0 if dur else None,
+            "referer": None,
         })
     return items, None
 
@@ -439,7 +443,226 @@ def subtitlecat_search(http: Http, query: str, prefer_langs, probe_limit=6):
             "ext": found[pick].rsplit(".", 1)[-1].lower(),
             "url": SUBCAT_BASE + found[pick],
             "duration": None,
+            "referer": SUBCAT_BASE,
         })
+    return items, None
+
+
+# ----------------------------------------------------------------------------
+# JAV字幕（javzimu.com）
+# ----------------------------------------------------------------------------
+_JAVZIMU_VERIFY = threading.Event()  # 触发人机验证后本进程内熔断，后续不再请求该站
+
+
+def _guess_lang(text):
+    """从文件名/语种字段猜语言，返回 (lang, explicit)；猜不出默认简体、非显式。"""
+    low = (text or "").lower()
+    if any(m in low for m in ("繁体", "繁中", "繁", "traditional", "zh-tw", "cht")):
+        return "zh-TW", True
+    if any(m in low for m in ("简体", "双语", "简中", "简", "simplified", "zh-cn", "chs")):
+        return "zh-CN", True
+    return "zh-CN", False
+
+
+def _javzimu_needs_verify(data):
+    if not isinstance(data, dict):
+        return False
+    if data.get("turnstile_required") or data.get("captcha_required") or data.get("captcha_blocked"):
+        return True
+    blob = " ".join(str(data.get(k) or "") for k in ("code", "error", "result")).lower()
+    return any(k in blob for k in ("turnstile", "captcha", "verification", "人机验证", "验证码"))
+
+
+def parse_javzimu_search(data, query):
+    """解析 javzimu 搜索 JSON → (items, err)。纯解析；命中人机验证时置熔断。"""
+    if _javzimu_needs_verify(data):
+        _JAVZIMU_VERIFY.set()
+        return [], "JAV字幕 需要人机验证"
+    want = norm_code(extract_code(query) or query)
+    items = []
+    for it in (data or {}).get("data") or []:
+        if not isinstance(it, dict):
+            continue
+        name = (it.get("name") or "").strip()
+        cid = it.get("cid")
+        if not name or cid in (None, ""):
+            continue
+        if want and want not in norm_code(name):
+            continue
+        ext = (it.get("ext") or "srt").lower().lstrip(".")
+        if ext == "ssa":
+            ext = "ass"
+        if ext not in ("srt", "ass"):
+            continue
+        params = {"cid": cid, "ext": it.get("ext") or ext, "name": name}
+        if it.get("_ts") not in (None, ""):
+            params["_ts"] = it["_ts"]
+        if it.get("_sig") not in (None, ""):
+            params["_sig"] = it["_sig"]
+        lang, explicit = _guess_lang(name)
+        items.append({
+            "source": "JAV字幕",
+            "name": name,
+            "lang": lang,
+            "lang_explicit": explicit,
+            "ext": ext,
+            "url": f"{JAVZIMU_BASE}/api/download?" + urllib.parse.urlencode(params),
+            "duration": None,  # 接口 duration 单位未验证，不参与时长打分
+            "referer": JAVZIMU_BASE + "/",
+        })
+    return items, None
+
+
+def javzimu_search(http, query):
+    if _JAVZIMU_VERIFY.is_set():
+        return [], "JAV字幕 需要人机验证"
+    url = f"{JAVZIMU_BASE}/api/search?name={urllib.parse.quote(query)}"
+    try:
+        raw = http.get(url, referer=JAVZIMU_BASE + "/")
+    except urllib.error.HTTPError as e:
+        # 人机验证时站点回 403 + JSON，读出来交给解析层置熔断
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace"))
+        except Exception:
+            return [], f"JAV字幕 请求失败: {e}"
+        return parse_javzimu_search(data, query)
+    except Exception as e:
+        return [], f"JAV字幕 请求失败: {e}"
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except Exception as e:
+        return [], f"JAV字幕 请求失败: {e}"
+    return parse_javzimu_search(data, query)
+
+
+# ----------------------------------------------------------------------------
+# 爱译网（aiyi1.com）
+# ----------------------------------------------------------------------------
+def _aiyi1_field(text, label):
+    m = re.search(rf"{label}[：:]\s*([^<\n]+)", text or "")
+    if not m:
+        return ""
+    # 列表摘录里多个字段空格相连（如「字幕格式：SRT 字幕语种：…」），截到下一个「标签：」之前
+    return re.split(r"\s+(?=\S{2,8}[：:])", m.group(1))[0].strip()
+
+
+def parse_aiyi1_list(html, query):
+    """解析爱译网搜索列表页 → 条目 [{href, title, format, lang_text}]（已按番号过滤）。"""
+    want = norm_code(extract_code(query) or query)
+    entries = []
+    chunks = re.split(r'<article[^>]*class="[^"]*default-post-list-item', html or "")[1:]
+    if not chunks:  # 旧主题兜底
+        chunks = (html or "").split('<div class="post-box">')[1:]
+    for chunk in chunks:
+        m = re.search(r'<h2[^>]*class="title"[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                      chunk, re.S)
+        if not m:
+            for am in re.finditer(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', chunk, re.S):
+                t = re.sub(r"<[^>]*>", "", am.group(2)).strip()
+                if t and want and want in norm_code(t):
+                    m = am
+                    break
+        if not m:
+            continue
+        href = m.group(1).strip()
+        title = re.sub(r"<[^>]*>", "", m.group(2)).strip()
+        if not href or not title:
+            continue
+        code_text = _aiyi1_field(chunk, "匹配视频")
+        if want and want not in norm_code(title) and want not in norm_code(code_text):
+            continue
+        entries.append({
+            "href": href,
+            "title": title,
+            "format": _aiyi1_field(chunk, "字幕格式"),
+            "lang_text": _aiyi1_field(chunk, "字幕语种"),
+        })
+    return entries
+
+
+def _parse_size(text):
+    m = re.search(r"([\d.]+)\s*([KMG]?B)", text or "", re.I)
+    if not m:
+        return 0
+    mult = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}[m.group(2).upper()]
+    try:
+        return float(m.group(1)) * mult
+    except ValueError:
+        return 0
+
+
+def parse_aiyi1_article(html):
+    """解析爱译网文章页 → {url, size, name, format, lang_text, code}，无下载链接返回 None。"""
+    html = html or ""
+    m = re.search(r'<a[^>]+href="([^"]+)"[^>]*>\s*下载字幕\s*\|?\s*([^<]*)</a>', html)
+    if m:
+        url, size_text = m.group(1), m.group(2)
+    else:
+        m = re.search(r'<a[^>]+href="([^"]+\.(?:srt|ass|ssa))"[^>]*>', html, re.I)
+        if not m:
+            return None
+        url, size_text = m.group(1), ""
+    return {
+        "url": url.strip(),
+        "size": _parse_size(size_text),
+        "name": _aiyi1_field(html, "文件名"),
+        "format": _aiyi1_field(html, "字幕格式"),
+        "lang_text": _aiyi1_field(html, "字幕语种"),
+        "code": _aiyi1_field(html, "匹配视频"),
+    }
+
+
+def select_aiyi1_candidates(cands):
+    """按大小降序，每种语言只留最大的一条。"""
+    out, seen_lang = [], set()
+    for c in sorted(cands, key=lambda x: -x.get("size", 0)):
+        if c["lang"] in seen_lang:
+            continue
+        seen_lang.add(c["lang"])
+        out.append(c)
+    return out
+
+
+def aiyi1_search(http, query):
+    try:
+        html = http.get(f"{AIYI1_BASE}/?s={urllib.parse.quote(query)}").decode(
+            "utf-8", "replace")
+    except Exception as e:
+        return [], f"爱译 请求失败: {e}"
+    want = norm_code(extract_code(query) or query)
+    cands = []
+    for e in parse_aiyi1_list(html, query)[:4]:  # 文章页最多抓 4 个
+        try:
+            page = http.get(e["href"], referer=AIYI1_BASE + "/").decode("utf-8", "replace")
+        except Exception:
+            continue
+        art = parse_aiyi1_article(page)
+        if not art or not art["url"].startswith("http"):
+            continue
+        if want and art["code"] and want not in norm_code(art["code"]):
+            continue
+        ext = art["url"].split("?")[0].rsplit(".", 1)[-1].lower()
+        if ext not in ("srt", "ass", "ssa"):
+            ext = (art["format"] or e["format"] or "srt").lower()
+        if ext == "ssa":
+            ext = "ass"
+        if ext not in ("srt", "ass"):
+            continue
+        lang, explicit = _guess_lang(art["lang_text"] or e["lang_text"])
+        cands.append({
+            "source": "爱译",
+            "name": art["name"] or e["title"],
+            "lang": lang,
+            "lang_explicit": explicit,
+            "ext": ext,
+            "url": art["url"],
+            "duration": None,
+            "referer": e["href"],
+            "size": art["size"],
+        })
+    items = select_aiyi1_candidates(cands)
+    for it in items:
+        it.pop("size", None)
     return items, None
 
 
@@ -670,6 +893,16 @@ def process_video(video_path, opt, http):
         items += it
         if e:
             errs.append(e)
+    if "javzimu" in srcs:
+        it, e = javzimu_search(http, query)
+        items += it
+        if e:
+            errs.append(e)
+    if "aiyi1" in srcs:
+        it, e = aiyi1_search(http, query)
+        items += it
+        if e:
+            errs.append(e)
 
     if not items:
         res["status"] = "FAIL"
@@ -697,7 +930,7 @@ def process_video(video_path, opt, http):
         c for c in items if not opt.min_score or c["score"] >= opt.min_score][:max(opt.tries, opt.keep * 4)]
     for cand in pool:
         try:
-            raw = http.get(cand["url"], referer=SUBCAT_BASE if cand["source"] == "SubtitleCat" else None)
+            raw = http.get(cand["url"], referer=cand.get("referer"))
         except Exception as e:
             tried.append(f"{cand['source']} 下载失败: {e}")
             continue
@@ -795,7 +1028,7 @@ def main(argv=None):
     ap.add_argument("-f", "--overwrite", action="store_true", help="覆盖已存在的字幕")
     ap.add_argument("-j", "--jobs", type=int, default=4, help="并发处理数（默认 4）")
     ap.add_argument("--source", default="xunlei",
-                    help="字幕源，逗号分隔：xunlei / xunlei,subtitlecat（默认只用迅雷，"
+                    help="字幕源，逗号分隔：xunlei / subtitlecat / javzimu / aiyi1（默认只用迅雷，"
                          "SubtitleCat 在国内经常超时，批量时很慢）")
     ap.add_argument("--prefer-langs", default="zh-CN,zh-TW", help="语言优先顺序")
     ap.add_argument("--tries", type=int, default=3, help="每个视频最多尝试几个候选（默认 3）")

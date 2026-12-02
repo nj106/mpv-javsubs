@@ -1,0 +1,314 @@
+# -*- coding: utf-8 -*-
+"""javsubs_cli 新增字幕源（javzimu / aiyi1）的解析与行为测试。
+
+夹具按两站的真实响应结构构造（javzimu 成功响应为接口字段样本，
+aiyi1 列表/文章页按 2026-12-02 线上页面结构裁剪），不联网。
+运行：python3 -m unittest tests.test_sources -v（或直接 python3 tests/test_sources.py）
+"""
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import types
+import unittest
+import urllib.error
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CLI_PATH = os.path.normpath(os.path.join(HERE, os.pardir, "cli", "javsubs_cli.py"))
+_spec = importlib.util.spec_from_file_location("javsubs_cli", CLI_PATH)
+cli = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(cli)
+
+
+class FakeHttp:
+    """按 URL 路由返回预置响应；值可以是 bytes 或要抛出的异常。"""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def get(self, url, referer=None):
+        self.calls.append(url)
+        r = self.routes[url]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+# ----------------------------------------------------------------------------
+# javzimu 夹具
+# ----------------------------------------------------------------------------
+JAVZIMU_OK = {
+    "code": 0,
+    "result": "ok",
+    "remaining": 3,
+    "data": [
+        {"cid": "abc1", "ext": "srt", "name": "MDON-082 简体中文.srt",
+         "duration": 4620, "_ts": 1700000000, "_sig": "sig1"},
+        {"cid": "abc2", "ext": "ass", "name": "MDON-082 繁體中文.ass",
+         "duration": 4620, "_ts": 1700000000, "_sig": "sig2"},
+        {"cid": "abc3", "ext": "srt", "name": "SSNI-497 简体.srt",
+         "duration": 7200, "_ts": 1, "_sig": "sig3"},
+        {"cid": "abc4", "ext": "srt", "name": "MDON-082.srt", "duration": 4620},
+    ],
+}
+
+# 线上实测的验证响应形态（HTTP 403 + 此 JSON）
+JAVZIMU_CAPTCHA = {"error": "Search verification required.",
+                   "captcha_required": True, "remaining": 0}
+
+
+class JavzimuParseTest(unittest.TestCase):
+    def setUp(self):
+        cli._JAVZIMU_VERIFY.clear()
+
+    def tearDown(self):
+        cli._JAVZIMU_VERIFY.clear()
+
+    def test_parse_filters_and_languages(self):
+        items, err = cli.parse_javzimu_search(JAVZIMU_OK, "MDON-082")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 3)  # SSNI-497 被番号过滤掉
+        by_cid = {it["url"].split("cid=")[1].split("&")[0]: it for it in items}
+
+        cn = by_cid["abc1"]
+        self.assertEqual(cn["source"], "JAV字幕")
+        self.assertEqual(cn["lang"], "zh-CN")
+        self.assertTrue(cn["lang_explicit"])
+        self.assertEqual(cn["ext"], "srt")
+        self.assertIsNone(cn["duration"])
+        self.assertEqual(cn["referer"], "https://javzimu.com/")
+        self.assertIn("_ts=1700000000", cn["url"])
+        self.assertIn("_sig=sig1", cn["url"])
+        self.assertIn("ext=srt", cn["url"])
+
+        tw = by_cid["abc2"]
+        self.assertEqual(tw["lang"], "zh-TW")
+        self.assertTrue(tw["lang_explicit"])
+        self.assertEqual(tw["ext"], "ass")
+
+        plain = by_cid["abc4"]  # 无语种标记 → 默认简体、非显式；无 _ts/_sig 时不拼
+        self.assertEqual(plain["lang"], "zh-CN")
+        self.assertFalse(plain["lang_explicit"])
+        self.assertNotIn("_ts=", plain["url"])
+        self.assertNotIn("_sig=", plain["url"])
+
+    def test_parse_turnstile_trips_breaker(self):
+        items, err = cli.parse_javzimu_search(
+            {"turnstile_required": True, "data": []}, "MDON-082")
+        self.assertEqual(items, [])
+        self.assertEqual(err, "JAV字幕 需要人机验证")
+        self.assertTrue(cli._JAVZIMU_VERIFY.is_set())
+
+    def test_search_circuit_breaker_no_second_request(self):
+        body = json.dumps(JAVZIMU_CAPTCHA).encode()
+        http_err = urllib.error.HTTPError(
+            "https://javzimu.com/api/search", 403, "Forbidden", None, io.BytesIO(body))
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082": http_err,
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        self.assertEqual(len(http.calls), 1)
+
+        items, err = cli.javzimu_search(http, "SSNI-497")  # 熔断后不再发请求
+        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        self.assertEqual(len(http.calls), 1)
+
+    def test_search_ok_roundtrip(self):
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082":
+                json.dumps(JAVZIMU_OK).encode(),
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 3)
+
+
+# ----------------------------------------------------------------------------
+# aiyi1 夹具（按线上主题结构裁剪）
+# ----------------------------------------------------------------------------
+def _aiyi1_item(href, title, fmt, lang_text, code, post_id):
+    return f"""
+<article class="default-post-list-item post-wrapper card-layout post-{post_id} type-post" data-aos="fade-up">
+  <div class="post-wrapper-inner"><div class="content-container">
+    <h2 class="title"><span class="title-span"><a class="title-animation-underline" href="{href}">{title}</a></span></h2>
+    <p class="excerpt">字幕格式：{fmt} 字幕语种：{lang_text} 字幕来源：个人 主要演员：某演员 匹配视频：{code} [&hellip;]</p>
+  </div></div>
+  <footer class="footer-wrap"><div class="terms-wrapper">
+    <a class="term-item" href="https://www.aiyi1.com/riju"><span>日剧字幕</span></a>
+  </div></footer>
+</article>"""
+
+
+AIYI1_LIST_HTML = "<html><body><main>" + "".join([
+    _aiyi1_item("https://www.aiyi1.com/1.html", "IPZZ-508(translated from Chinese)",
+                "SRT", "中文简体", "IPZZ", 1),
+    _aiyi1_item("https://www.aiyi1.com/2.html", "IPZZ-508 繁体版",
+                "SRT", "中文繁体", "IPZZ", 2),
+    _aiyi1_item("https://www.aiyi1.com/4.html", "IPZZ-508 简体小文件版",
+                "SRT", "中文简体", "IPZZ", 4),
+    _aiyi1_item("https://www.aiyi1.com/3.html", "SSNI-497(translated from Chinese)",
+                "SRT", "中文简体", "SSNI", 3),
+]) + "</main></body></html>"
+
+
+def _aiyi1_article(code, lang_text, dl_url, size, filename, fmt="SRT"):
+    return f"""<html><body><article>
+<p>字幕格式：{fmt}</p>
+<p>字幕语种：{lang_text}</p>
+<p>字幕来源：个人</p>
+<p>主要演员：某演员</p>
+<p>匹配视频：{code}</p>
+<p><a href="{dl_url}">下载字幕 |{size}</a></p>
+<p>文件名：{filename}</p>
+</article></body></html>"""
+
+
+AIYI1_ARTICLES = {
+    "https://www.aiyi1.com/1.html": _aiyi1_article(
+        "IPZZ-508", "中文简体",
+        "https://a.hinimg.com/aiyi-files/2025/03/IPZZ-508-zh-CN.srt",
+        "23KB", "IPZZ-508(translated from Chinese)"),
+    "https://www.aiyi1.com/2.html": _aiyi1_article(
+        "IPZZ-508", "中文繁体",
+        "https://a.hinimg.com/aiyi-files/2025/03/IPZZ-508-zh-TW.srt",
+        "31KB", "IPZZ-508 繁体版"),
+    "https://www.aiyi1.com/4.html": _aiyi1_article(
+        "IPZZ-508", "中文简体",
+        "https://a.hinimg.com/aiyi-files/2025/03/IPZZ-508-zh-CN-small.srt",
+        "18KB", "IPZZ-508 简体小文件版"),
+}
+
+
+class Aiyi1ParseTest(unittest.TestCase):
+    def test_parse_list_filters_by_code(self):
+        entries = cli.parse_aiyi1_list(AIYI1_LIST_HTML, "IPZZ-508")
+        self.assertEqual([e["href"] for e in entries], [
+            "https://www.aiyi1.com/1.html",
+            "https://www.aiyi1.com/2.html",
+            "https://www.aiyi1.com/4.html",
+        ])  # SSNI-497 被过滤
+        self.assertEqual(entries[0]["format"], "SRT")
+        self.assertEqual(entries[0]["lang_text"], "中文简体")
+
+    def test_parse_article(self):
+        art = cli.parse_aiyi1_article(AIYI1_ARTICLES["https://www.aiyi1.com/1.html"])
+        self.assertEqual(art["url"],
+                         "https://a.hinimg.com/aiyi-files/2025/03/IPZZ-508-zh-CN.srt")
+        self.assertEqual(art["size"], 23 * 1024)
+        self.assertEqual(art["name"], "IPZZ-508(translated from Chinese)")
+        self.assertEqual(art["code"], "IPZZ-508")
+        self.assertIsNone(cli.parse_aiyi1_article("<html>没有下载链接</html>"))
+
+    def test_select_largest_per_language(self):
+        cands = [
+            {"lang": "zh-CN", "size": 18 * 1024, "url": "small"},
+            {"lang": "zh-TW", "size": 31 * 1024, "url": "tw"},
+            {"lang": "zh-CN", "size": 23 * 1024, "url": "big"},
+        ]
+        picked = cli.select_aiyi1_candidates(cands)
+        self.assertEqual([c["url"] for c in picked], ["tw", "big"])
+
+    def test_search_end_to_end(self):
+        routes = {"https://www.aiyi1.com/?s=IPZZ-508": AIYI1_LIST_HTML.encode()}
+        routes.update({k: v.encode() for k, v in AIYI1_ARTICLES.items()})
+        http = FakeHttp(routes)
+        items, err = cli.aiyi1_search(http, "IPZZ-508")
+        self.assertIsNone(err)
+        self.assertEqual(len(http.calls), 4)  # 1 次搜索 + 3 篇文章（SSNI 未抓）
+
+        self.assertEqual(len(items), 2)  # 每种语言只留最大
+        by_lang = {it["lang"]: it for it in items}
+        cn = by_lang["zh-CN"]
+        self.assertEqual(cn["url"],
+                         "https://a.hinimg.com/aiyi-files/2025/03/IPZZ-508-zh-CN.srt")
+        self.assertEqual(cn["source"], "爱译")
+        self.assertTrue(cn["lang_explicit"])
+        self.assertEqual(cn["ext"], "srt")
+        self.assertIsNone(cn["duration"])
+        self.assertEqual(cn["referer"], "https://www.aiyi1.com/1.html")
+        self.assertNotIn("size", cn)
+
+        tw = by_lang["zh-TW"]
+        self.assertEqual(tw["referer"], "https://www.aiyi1.com/2.html")
+
+    def test_search_caps_article_fetches_at_4(self):
+        items_html = "".join(
+            _aiyi1_item(f"https://www.aiyi1.com/{i}.html", f"IPZZ-508 版本{i}",
+                        "SRT", "中文简体", "IPZZ", i)
+            for i in range(1, 7))
+        routes = {"https://www.aiyi1.com/?s=IPZZ-508":
+                  f"<html><body>{items_html}</body></html>".encode()}
+        for i in range(1, 7):
+            routes[f"https://www.aiyi1.com/{i}.html"] = _aiyi1_article(
+                "IPZZ-508", "中文简体", f"https://a.hinimg.com/x/IPZZ-508-{i}.srt",
+                "20KB", f"IPZZ-508 版本{i}").encode()
+        http = FakeHttp(routes)
+        items, err = cli.aiyi1_search(http, "IPZZ-508")
+        self.assertIsNone(err)
+        article_calls = [c for c in http.calls if c.endswith(".html")]
+        self.assertEqual(len(article_calls), 4)
+        self.assertEqual(len(items), 1)  # 同为简体，只留最大（同大小取先到）
+
+
+# ----------------------------------------------------------------------------
+# 既有源行为不变（referer 泛化回归）
+# ----------------------------------------------------------------------------
+class ExistingSourcesRefererTest(unittest.TestCase):
+    def test_xunlei_referer_none(self):
+        with open(os.path.join(HERE, "fixtures", "xunlei.json"), encoding="utf-8") as f:
+            raw = f.read().encode()
+        http = FakeHttp({f"{cli.XUNLEI_API}?gcid=&cid=&name=SSNI-497": raw})
+        items, err = cli.xunlei_search(http, "SSNI-497")
+        self.assertIsNone(err)
+        self.assertTrue(items)
+        self.assertTrue(all(it["referer"] is None for it in items))
+
+    def test_subtitlecat_referer_preserved(self):
+        search_html = """
+        <table><tr><td><a href="subs/abc/ipzz-508.html">IPZZ-508</a></td>
+        <td><span class="sub-table__metric-label">Languages</span><span class="sub-table__metric-value">3</span></td></tr></table>
+        """
+        detail_html = '<a href="/subs/abc/ipzz-508-zh-CN.srt">简体</a>'
+        http = FakeHttp({
+            f"{cli.SUBCAT_BASE}/index.php?search=IPZZ-508": search_html.encode(),
+            f"{cli.SUBCAT_BASE}/subs/abc/ipzz-508.html": detail_html.encode(),
+        })
+        items, err = cli.subtitlecat_search(http, "IPZZ-508", ["zh-CN", "zh-TW"])
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["referer"], cli.SUBCAT_BASE)
+        self.assertEqual(items[0]["url"], f"{cli.SUBCAT_BASE}/subs/abc/ipzz-508-zh-CN.srt")
+
+
+# ----------------------------------------------------------------------------
+# process_video 分发接线
+# ----------------------------------------------------------------------------
+class DispatchTest(unittest.TestCase):
+    def test_new_sources_dispatched(self):
+        cand = {"source": "JAV字幕", "name": "IPZZ-508 简体.srt", "lang": "zh-CN",
+                "lang_explicit": True, "ext": "srt", "url": "https://example.com/x.srt",
+                "duration": None, "referer": "https://javzimu.com/"}
+        orig_j, orig_a = cli.javzimu_search, cli.aiyi1_search
+        cli.javzimu_search = lambda http, q: ([dict(cand)], None)
+        cli.aiyi1_search = lambda http, q: ([], None)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                video = os.path.join(d, "IPZZ-508.mp4")
+                open(video, "wb").close()
+                opt = types.SimpleNamespace(
+                    out_dir=None, tag_lang=False, keep=1, overwrite=False,
+                    no_duration=True, source="javzimu,aiyi1",
+                    prefer_langs=["zh-CN", "zh-TW"], probe_limit=6,
+                    min_score=0, dry_run=True, tries=3, bom=False, verbose=0)
+                res = cli.process_video(video, opt, FakeHttp({}))
+        finally:
+            cli.javzimu_search, cli.aiyi1_search = orig_j, orig_a
+        self.assertEqual(res["status"], "DRY")
+        self.assertIn("JAV字幕", res["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

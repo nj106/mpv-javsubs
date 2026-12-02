@@ -13,7 +13,7 @@ services:
       - SCAN_DIR=/data
       - STATE_DIR=/state
       - INTERVAL=${INTERVAL:-1800}
-      - SOURCES=xunlei,subtitlecat
+      - SOURCES=xunlei,subtitlecat,javzimu,aiyi1
       - PREFER_LANGS=zh-CN,zh-TW
       - JOBS=2
       - MIN_SCORE=90

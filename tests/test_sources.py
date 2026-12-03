@@ -258,7 +258,8 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertEqual(len(items), 3)
         self.assertEqual(cli._javzimu_cooldown_until(), 0.0)
 
-    def test_search_turnstile_solver_down_cooldown_6h(self):
+    def test_search_solver_down_falls_back_to_python(self):
+        # 求解器不可达时回落 Python 路径；Python 也撞 Turnstile 则冷却 1 小时
         self._stub_solver_search((None, "solver_down"))
         http = FakeHttp({
             "https://javzimu.com/api/search?name=MDON-082":
@@ -266,8 +267,9 @@ class JavzimuParseTest(unittest.TestCase):
         })
         items, err = cli.javzimu_search(http, "MDON-082")
         self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        self.assertEqual(len(http.calls), 1)  # Python 路径确实发了请求
         delta = cli._javzimu_cooldown_until() - cli.time.time()
-        self.assertTrue(21500 < delta < 21700, delta)  # 求解器不可达回落 6 小时
+        self.assertTrue(3500 < delta < 3700, delta)
 
     def test_search_browser_captcha_then_solve(self):
         self._stub_solver_search([(None, "captcha"), (JAVZIMU_OK, None)])

@@ -719,13 +719,19 @@ def _javzimu_solver_search(query):
     _javzimu_pace()
     try:
         q = urllib.parse.urlencode({"name": query})
-        status, body = _solver_get(f"{_JAVZIMU_SOLVER_URL}/javzimu_search?{q}", timeout=150)
+        status, body = _solver_get(f"{_JAVZIMU_SOLVER_URL}/javzimu_search?{q}", timeout=240)
         outer = json.loads(body)
         if status != 200 or not isinstance(outer, dict) or "body" not in outer:
             return None, "solver_down"
         if outer.get("status") == 429:
             return None, "rate"
         data = json.loads(outer["body"])
+    except (TimeoutError, urllib.error.URLError) as e:
+        # 求解器在忙（解控件慢）与连不上要分开：超时按被门处理（冷却 1 小时），
+        # 连接拒绝等不可达才回落 6 小时
+        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+            return None, "gated"
+        return None, "solver_down"
     except Exception:
         return None, "solver_down"
     gate = _javzimu_gate(data) if isinstance(data, dict) else None

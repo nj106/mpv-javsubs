@@ -258,6 +258,20 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertEqual(len(items), 3)
         self.assertEqual(cli._javzimu_cooldown_until(), 0.0)
 
+    def test_search_date_code_underscore_retry(self):
+        # 日期番号连字符形无结果时换下划线形再搜一轮
+        empty = {"code": 0, "data": []}
+        hit = {"code": 0, "data": [
+            {"name": "080924_001.srt", "cid": "d1", "ext": "srt",
+             "languages": ["zh"], "duration": 4983500},
+        ]}
+        self._stub_solver_search([(empty, None), (hit, None)])
+        http = FakeHttp({})
+        items, err = cli.javzimu_search(http, "080924-001")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "080924_001.srt")
+
     def test_search_solver_down_falls_back_to_python(self):
         # 求解器不可达时回落 Python 路径；Python 也撞 Turnstile 则冷却 1 小时
         self._stub_solver_search((None, "solver_down"))

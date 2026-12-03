@@ -831,6 +831,17 @@ def _javzimu_solve_captcha(http):
 
 
 def javzimu_search(http, query):
+    items, err = _javzimu_search_once(http, query)
+    # 日期番号（6 位日期-编号）连字符形无结果时，换下划线形再搜一轮：
+    # 1pon/carib 系字幕常以下划线命名（如 080924_001），站点索引未必互通
+    if err is None and not items and re.fullmatch(r"\d{6}-\d+", query or ""):
+        items2, err2 = _javzimu_search_once(http, query.replace("-", "_", 1))
+        if err2 is None:
+            return items2, None
+    return items, err
+
+
+def _javzimu_search_once(http, query):
     if time.time() < _javzimu_cooldown_until():
         return [], "JAV字幕 冷却中"
     if _JAVZIMU_VERIFY.is_set():

@@ -100,6 +100,41 @@ def _javzimu_403():
         io.BytesIO(json.dumps(JAVZIMU_CAPTCHA).encode()))
 
 
+class JaTranslateTest(unittest.TestCase):
+    def test_parse_avsub_movie_ja(self):
+        html = ('<a href="/movie83853/sdam-044---2020/subtitles/ja/137547">j</a>'
+                '<a href="/movie83853/sdam-044---2020/subtitles/zh/99">z</a>')
+        self.assertEqual(cli.parse_avsub_movie(html, "ja"),
+                         ["/movie83853/sdam-044---2020/subtitles/ja/137547"])
+        self.assertEqual(cli.parse_avsub_movie(html),
+                         ["/movie83853/sdam-044---2020/subtitles/zh/99"])
+
+    def test_score_translate_penalty(self):
+        items = [
+            {"name": "SDAM-044 - Japanese", "lang": "ja", "lang_explicit": True,
+             "ext": "srt", "duration": None, "translate": True},
+            {"name": "SDAM-044 中文", "lang": "zh-CN", "lang_explicit": True,
+             "ext": "srt", "duration": None},
+        ]
+        scored = cli.score_items(items, "SDAM-044", "SDAM-044", 8342.1)
+        self.assertEqual(scored[0]["lang"], "zh-CN")
+        self.assertEqual(scored[0]["score"], 106)
+        self.assertEqual(scored[1]["score"], 101)
+
+    def test_translate_srt_keeps_timing(self):
+        srt = ("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n"
+               "2\n00:00:03,000 --> 00:00:04,000\nありがとう\n")
+
+        class StubHttp:
+            def post_json(self, url, payload, referer=None, headers=None):
+                import json as _j
+                return _j.dumps({"choices": [{"message": {"content":
+                    "1. 你好\n2. 谢谢"}}]}).encode()
+        out = cli.translate_srt_ja_zh(StubHttp(), srt)
+        self.assertIn("00:00:01,000 --> 00:00:02,000\n你好", out)
+        self.assertIn("00:00:03,000 --> 00:00:04,000\n谢谢", out)
+
+
 class NormalizeUrlTest(unittest.TestCase):
     def test_space_and_non_ascii_encoded(self):
         u = cli._normalize_url("https://www.subtitlecat.com/subs/1682/SDAM-044-RM [Decensored] 媚薬-zh-CN.srt")

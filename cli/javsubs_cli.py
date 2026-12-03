@@ -65,6 +65,7 @@ QUALITY_TAGS = [
 # 打分权重（与 mpv 脚本保持一致）
 W_CODE, W_ZH_CN, W_ZH_TW, W_OTHER = 60, 40, 32, 12
 W_LANG_EXPLICIT, W_DUR_EXACT, W_DUR_NEAR, W_DUR_OK, W_ASS, PEN_DUR_FAR = 6, 70, 45, 15, 3, -25
+W_TRANSLATE_PENALTY = 5  # 日译中候选扣分：原生中文同分时优先
 
 
 def _init_console():
@@ -424,16 +425,19 @@ class Http:
         with self.opener.open(req, timeout=self.timeout) as r:
             return r.read()
 
-    def post_json(self, url: str, payload, referer=None):
+    def post_json(self, url: str, payload, referer=None, headers=None):
+        hdrs = {
+            "User-Agent": UA,
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+        }
+        if headers:
+            hdrs.update(headers)
         req = urllib.request.Request(
             _normalize_url(url),
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "User-Agent": UA,
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                "Accept": "*/*",
-                "Content-Type": "application/json",
-            },
+            headers=hdrs,
             method="POST",
         )
         if referer:
@@ -1065,10 +1069,10 @@ def parse_avsub_search(html, query):
     return paths[:2]
 
 
-def parse_avsub_movie(html):
-    """电影页 → 中文字幕详情页路径列表。"""
+def parse_avsub_movie(html, lang="zh"):
+    """电影页 → 指定语种字幕详情页路径列表。"""
     out = []
-    for m in re.finditer(r'href="(/movie\d+/[^"]+/subtitles/zh/\d+)"', html):
+    for m in re.finditer(r'href="(/movie\d+/[^"]+/subtitles/' + lang + r'/\d+)"', html):
         if m.group(1) not in out:
             out.append(m.group(1))
     return out
@@ -1133,7 +1137,9 @@ def avsubtitles_search(http, query):
                              referer=AVSUB_BASE + "/").decode("utf-8", "replace")
         except Exception:
             continue
-        for detail_path in parse_avsub_movie(movie)[:4]:
+        detail_paths = [(p_, "zh") for p_ in parse_avsub_movie(movie, "zh")[:4]]
+        detail_paths += [(p_, "ja") for p_ in parse_avsub_movie(movie, "ja")[:2]]
+        for detail_path, dlang in detail_paths:
             try:
                 time.sleep(0.5)
                 detail_url = AVSUB_BASE + detail_path
@@ -1146,10 +1152,10 @@ def avsubtitles_search(http, query):
                 continue
             pre_url = (f"{AVSUB_BASE}/download_page.php"
                        f"?subid={d['subid']}&revid={d['revid']}")
-            cands.append({
+            cand = {
                 "source": "AVSubtitles",
-                "name": d["name"] or f"{query} - Chinese",
-                "lang": _detect_zh_script(d["preview"]),
+                "name": d["name"] or f"{query} - {'Japanese' if dlang == 'ja' else 'Chinese'}",
+                "lang": "ja" if dlang == "ja" else _detect_zh_script(d["preview"]),
                 "lang_explicit": True,
                 "ext": d["ext"],
                 "url": (f"{AVSUB_BASE}/download_sub.php"
@@ -1158,7 +1164,10 @@ def avsubtitles_search(http, query):
                 "pre_referer": detail_url,
                 "referer": pre_url,
                 "duration": d["duration"],
-            })
+            }
+            if dlang == "ja":
+                cand["translate"] = True
+            cands.append(cand)
     return cands, None
 
 
@@ -1187,13 +1196,81 @@ def maybe_unzip(raw: bytes, default_ext: str):
         return raw, default_ext
 
 
+# ----------------------------------------------------------------------------
+# 日译中：Google 免费档 Gemini（OpenAI 兼容端点），与 mdcng 同项目共用额度
+# ----------------------------------------------------------------------------
+_GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
+_GOOGLE_API_BASE = os.environ.get(
+    "GOOGLE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
+_GOOGLE_TRANSLATE_MODEL = os.environ.get("GOOGLE_TRANSLATE_MODEL", "gemini-3.5-flash-lite")
+_TRANSLATE_BATCH = 40
+
+
+def _gemini_translate_batch(http, texts):
+    """一批日文字幕行 → 简中行列表（等长）。失败抛异常。"""
+    numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
+    payload = {
+        "model": _GOOGLE_TRANSLATE_MODEL,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": "你是字幕翻译。把用户给出的日文字幕逐行译成简体中文，口语自然、人名地名保留常用译法。严格按原编号逐行输出，格式为「编号. 译文」，不要解释、不要合并或拆分行。"},
+            {"role": "user", "content": numbered},
+        ],
+    }
+    raw = http.post_json(
+        f"{_GOOGLE_API_BASE}/chat/completions", payload,
+        headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
+    data = json.loads(raw.decode("utf-8", "replace"))
+    content = data["choices"][0]["message"]["content"]
+    out = {}
+    for line in content.splitlines():
+        m = re.match(r"\s*(\d+)\s*[.、:：)]\s*(.*)", line)
+        if m:
+            out[int(m.group(1))] = m.group(2).strip()
+    if len(out) != len(texts):
+        raise ValueError(f"翻译行数不齐 {len(out)}/{len(texts)}")
+    return [out[i + 1] for i in range(len(texts))]
+
+
+def translate_srt_ja_zh(http, srt):
+    """把 SRT 文本的日文逐条译成简中，时间轴与编号不变。"""
+    blocks = re.split(r"\n\s*\n", srt.strip())
+    parsed = []
+    for b in blocks:
+        lines = b.splitlines()
+        if len(lines) < 3 or "-->" not in lines[1]:
+            parsed.append(None)
+            continue
+        parsed.append((lines[0], lines[1], " ".join(lines[2:])))
+    texts = [p[2] for p in parsed if p]
+    translated = []
+    for i in range(0, len(texts), _TRANSLATE_BATCH):
+        batch = texts[i:i + _TRANSLATE_BATCH]
+        try:
+            translated += _gemini_translate_batch(http, batch)
+        except Exception:
+            time.sleep(20)
+            translated += _gemini_translate_batch(http, batch)
+    it = iter(translated)
+    out_blocks = []
+    for p, b in zip(parsed, blocks):
+        if p is None:
+            out_blocks.append(b)
+        else:
+            out_blocks.append(f"{p[0]}\n{p[1]}\n{next(it)}")
+    return "\n\n".join(out_blocks) + "\n"
+
+
 def score_items(items, query, code, vdur):
     want = norm_code(code or query)
     for it in items:
         s = 0
         if want and want in norm_code(it["name"]):
             s += W_CODE
-        s += {"zh-CN": W_ZH_CN, "zh-TW": W_ZH_TW}.get(it["lang"], W_OTHER)
+        if it.get("translate"):
+            s += W_ZH_CN - W_TRANSLATE_PENALTY
+        else:
+            s += {"zh-CN": W_ZH_CN, "zh-TW": W_ZH_TW}.get(it["lang"], W_OTHER)
         if it.get("lang_explicit"):
             s += W_LANG_EXPLICIT
         it["dur_match"] = ""
@@ -1477,8 +1554,9 @@ def process_video(video_path, opt, http):
         if e:
             errs.append(e)
 
-    # 非中文候选提前剔除：只保留简中/繁中（内容语种在下载后还会再验一道）
-    zh_items = [it for it in items if it.get("lang") in ("zh-CN", "zh-TW")]
+    # 非中文候选提前剔除：保留简中/繁中，以及可日译中的日文候选（内容语种在下载后还会再验一道）
+    zh_items = [it for it in items if it.get("lang") in ("zh-CN", "zh-TW")
+                or (it.get("translate") and _GOOGLE_API_KEY)]
     if len(zh_items) < len(items):
         errs.append(f"非中文候选已剔除 {len(items) - len(zh_items)} 条")
     items = zh_items
@@ -1525,6 +1603,14 @@ def process_video(video_path, opt, http):
         if ncues == 0:
             tried.append(f"{cand['source']} 解析不出字幕条目")
             continue
+        if cand.get("translate"):
+            try:
+                srt = translate_srt_ja_zh(http, srt)
+                cand["translated"] = True
+                cand["lang"] = "zh-CN"
+            except Exception as e:
+                tried.append(f"{cand['source']} 日译中失败: {e}")
+                continue
         prob = quality_problem(srt)
         if prob:
             tried.append(f"{cand['source']} {prob}")
@@ -1556,7 +1642,7 @@ def process_video(video_path, opt, http):
             f.write(data)
         han = sum(1 for c in srt if "\u4e00" <= c <= "\u9fff")
         bonus = size_bonus(len(data))
-        saved.append((out_path, f"{cand['source']} {cand['ext'].upper()} {cand['lang']} "
+        saved.append((out_path, f"{cand['source']} {cand['ext'].upper()} {cand['lang']}{'（日译中）' if cand.get('translated') else ''} "
                                 f"score={cand['score'] + bonus}(原{cand['score']}+大小{bonus}) "
                                 f"{cand['dur_match']} {han}汉字 {ncues}条 源编码={enc}"))
 

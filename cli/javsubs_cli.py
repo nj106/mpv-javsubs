@@ -548,7 +548,7 @@ _JAVZIMU_LAST = {"t": 0.0}           # 上次搜索时刻（monotonic）
 # 站点按出口 IP 行为升级验证：短时多次验证码求解会触发 Turnstile 升级（2026-12-03 实测），
 # 故求解限速限次；遇 Turnstile/封锁后跨扫描冷却 6 小时，让 IP 降级回图片验证码档。
 _JAVZIMU_SOLVE_MIN_INTERVAL = 120    # 两次验证码求解最小间隔秒
-_JAVZIMU_MAX_SOLVES = 2              # 单次扫描最多求解次数
+_JAVZIMU_MAX_SOLVES = 6              # 单次扫描最多求解次数（配额约 5 次/解锁，整轮 24+ 搜索需多次解锁）
 _JAVZIMU_SOLVES = {"n": 0, "last": 0.0}
 _JAVZIMU_COOLDOWN_S = 6 * 3600
 _JAVZIMU_STATE_FILE = os.path.join(

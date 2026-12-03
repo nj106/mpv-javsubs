@@ -489,6 +489,32 @@ _JAVZIMU_QUOTA = {"remaining": 0}    # 验证通过后服务端按出口 IP 给�
 _JAVZIMU_FAILS = {"n": 0}            # 连续验证失败次数，达 2 次熔断
 _JAVZIMU_MIN_INTERVAL = 6.5          # 搜索最小间隔秒（站点限流 10 次/分，留余量）
 _JAVZIMU_LAST = {"t": 0.0}           # 上次搜索时刻（monotonic）
+# 站点按出口 IP 行为升级验证：短时多次验证码求解会触发 Turnstile 升级（2026-12-03 实测），
+# 故求解限速限次；遇 Turnstile/封锁后跨扫描冷却 6 小时，让 IP 降级回图片验证码档。
+_JAVZIMU_SOLVE_MIN_INTERVAL = 120    # 两次验证码求解最小间隔秒
+_JAVZIMU_MAX_SOLVES = 2              # 单次扫描最多求解次数
+_JAVZIMU_SOLVES = {"n": 0, "last": 0.0}
+_JAVZIMU_COOLDOWN_S = 6 * 3600
+_JAVZIMU_STATE_FILE = os.path.join(
+    os.environ.get("STATE_DIR", "/state"), "javzimu_cooldown.json")
+
+
+def _javzimu_cooldown_until():
+    try:
+        with open(_JAVZIMU_STATE_FILE, encoding="utf-8") as f:
+            return float(json.load(f).get("cooldown_until") or 0)
+    except Exception:
+        return 0.0
+
+
+def _javzimu_set_cooldown():
+    _JAVZIMU_VERIFY.set()
+    try:
+        os.makedirs(os.path.dirname(_JAVZIMU_STATE_FILE), exist_ok=True)
+        with open(_JAVZIMU_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"cooldown_until": time.time() + _JAVZIMU_COOLDOWN_S}, f)
+    except Exception:
+        pass
 
 
 def _guess_lang(text):
@@ -603,7 +629,15 @@ def _javzimu_fetch(http, query):
 
 
 def _javzimu_solve_captcha(http):
-    """取 SVG 验证码 → 解析答案 → 提交验证。成功则更新配额并返回 True。"""
+    """取 SVG 验证码 → 解析答案 → 提交验证。成功则更新配额并返回 True。
+    求解限速限次：短时多次求解会触发站点把该 IP 升级到 Turnstile。"""
+    if _JAVZIMU_SOLVES["n"] >= _JAVZIMU_MAX_SOLVES:
+        return False
+    wait = _JAVZIMU_SOLVE_MIN_INTERVAL - (time.monotonic() - _JAVZIMU_SOLVES["last"])
+    if _JAVZIMU_SOLVES["n"] > 0 and wait > 0:
+        time.sleep(wait)
+    _JAVZIMU_SOLVES["n"] += 1
+    _JAVZIMU_SOLVES["last"] = time.monotonic()
     try:
         ch = json.loads(http.get(
             f"{JAVZIMU_BASE}/api/captcha/challenge", referer=JAVZIMU_BASE + "/"
@@ -625,22 +659,24 @@ def _javzimu_solve_captcha(http):
         _JAVZIMU_FAILS["n"] = 0
         return True
     if resp.get("captcha_blocked"):
-        _JAVZIMU_VERIFY.set()
+        _javzimu_set_cooldown()
     return False
 
 
 def javzimu_search(http, query):
+    if time.time() < _javzimu_cooldown_until():
+        return [], "JAV字幕 冷却中"
     if _JAVZIMU_VERIFY.is_set():
         return [], "JAV字幕 需要人机验证"
     data, err = _javzimu_fetch(http, query)
     if err:
         if err == "JAV字幕 请求过频":
-            _JAVZIMU_VERIFY.set()
+            _javzimu_set_cooldown()
         return [], err
     items, perr = parse_javzimu_search(data, query)
     if perr != "JAV字幕 需要验证码":
         if perr == "JAV字幕 需要人机验证":
-            _JAVZIMU_VERIFY.set()
+            _javzimu_set_cooldown()
         elif _JAVZIMU_QUOTA["remaining"] > 0:
             _JAVZIMU_QUOTA["remaining"] -= 1
         return items, perr
@@ -651,16 +687,16 @@ def javzimu_search(http, query):
         if _JAVZIMU_QUOTA["remaining"] <= 0 and not _javzimu_solve_captcha(http):
             _JAVZIMU_FAILS["n"] += 1
             if _JAVZIMU_FAILS["n"] >= 2:
-                _JAVZIMU_VERIFY.set()
+                _javzimu_set_cooldown()
             return [], "JAV字幕 验证码验证失败"
     data, err = _javzimu_fetch(http, query)
     if err:
         if err == "JAV字幕 请求过频":
-            _JAVZIMU_VERIFY.set()
+            _javzimu_set_cooldown()
         return [], err
     items, perr = parse_javzimu_search(data, query)
     if perr == "JAV字幕 需要人机验证":
-        _JAVZIMU_VERIFY.set()
+        _javzimu_set_cooldown()
     elif perr is None and _JAVZIMU_QUOTA["remaining"] > 0:
         _JAVZIMU_QUOTA["remaining"] -= 1
     return items, perr

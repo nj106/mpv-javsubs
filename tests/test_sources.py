@@ -104,6 +104,14 @@ class JavzimuParseTest(unittest.TestCase):
         cli._JAVZIMU_FAILS["n"] = 0
         cli._JAVZIMU_LAST["t"] = 0.0
         cli._JAVZIMU_MIN_INTERVAL = 0.0  # 测试里关掉节流等待
+        cli._JAVZIMU_SOLVES["n"] = 0
+        cli._JAVZIMU_SOLVES["last"] = 0.0
+        cli._JAVZIMU_SOLVE_MIN_INTERVAL = 0.0
+        self._state_file = cli._JAVZIMU_STATE_FILE
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.unlink(path)  # 不存在 = 无冷却
+        cli._JAVZIMU_STATE_FILE = path
 
     def tearDown(self):
         cli._JAVZIMU_VERIFY.clear()
@@ -111,6 +119,14 @@ class JavzimuParseTest(unittest.TestCase):
         cli._JAVZIMU_FAILS["n"] = 0
         cli._JAVZIMU_LAST["t"] = 0.0
         cli._JAVZIMU_MIN_INTERVAL = 6.5
+        cli._JAVZIMU_SOLVES["n"] = 0
+        cli._JAVZIMU_SOLVES["last"] = 0.0
+        cli._JAVZIMU_SOLVE_MIN_INTERVAL = 120
+        try:
+            os.unlink(cli._JAVZIMU_STATE_FILE)
+        except OSError:
+            pass
+        cli._JAVZIMU_STATE_FILE = self._state_file
 
     def test_parse_filters_and_languages(self):
         items, err = cli.parse_javzimu_search(JAVZIMU_OK, "MDON-082")
@@ -153,6 +169,20 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertEqual(cli.parse_javzimu_captcha(JAVZIMU_CAPTCHA_SVG), "KVFMD")
         self.assertEqual(cli.parse_javzimu_captcha("<svg></svg>"), "")
 
+    def test_search_cooldown_skips_and_persists(self):
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082":
+                json.dumps({"turnstile_required": True, "data": []}).encode(),
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        self.assertGreater(cli._javzimu_cooldown_until(), 0)
+        # 冷却期内直接跳过，不再发请求
+        calls_before = len(http.calls)
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 冷却中"))
+        self.assertEqual(len(http.calls), calls_before)
+
     def test_search_solves_captcha_then_retries(self):
         search_url = "https://javzimu.com/api/search?name=MDON-082"
         http = FakeHttp({
@@ -178,8 +208,8 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
         self.assertTrue(cli._JAVZIMU_VERIFY.is_set())
 
-        items, err = cli.javzimu_search(http, "SSNI-497")  # 熔断后不再发请求
-        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        items, err = cli.javzimu_search(http, "SSNI-497")  # 熔断+冷却后不再发请求
+        self.assertEqual((items, err), ([], "JAV字幕 冷却中"))
         self.assertEqual(len(http.calls), 1)
 
     def test_search_verify_fail_twice_breaker(self):
@@ -202,7 +232,7 @@ class JavzimuParseTest(unittest.TestCase):
 
         calls = len(http.calls)
         items, err = cli.javzimu_search(http, "MDON-082")
-        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        self.assertEqual((items, err), ([], "JAV字幕 冷却中"))
         self.assertEqual(len(http.calls), calls)
 
     def test_search_rate_limited_breaker(self):

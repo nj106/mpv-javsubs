@@ -181,6 +181,41 @@ class AvPriorityTest(unittest.TestCase):
         self.assertEqual(len(files), 2)
 
 
+class AvOrderTest(unittest.TestCase):
+    def test_av_translated_before_other_sources(self):
+        ja = {"source": "AVSubtitles", "name": "SDAM-044 - Japanese", "lang": "ja",
+              "lang_explicit": True, "ext": "srt", "url": "https://x/ja.srt",
+              "duration": None, "referer": "https://www.avsubtitles.com/",
+              "translate": True}
+        other = {"source": "JAV字幕", "name": "SDAM-044 简体.srt", "lang": "zh-CN",
+                 "lang_explicit": True, "ext": "srt", "url": "https://x/other.srt",
+                 "duration": None, "referer": "https://javzimu.com/"}
+        orig_av, orig_j, orig_key = cli.avsubtitles_search, cli.javzimu_search, cli._GOOGLE_API_KEY
+        orig_tr = cli.translate_srt_to_zh
+        cli.avsubtitles_search = lambda http, q: ([dict(ja)], None)
+        cli.javzimu_search = lambda http, q: ([dict(other)], None)
+        cli._GOOGLE_API_KEY = "test-key"
+        cli.translate_srt_to_zh = lambda http, srt: _make_srt(30).decode("utf-8")
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                video = os.path.join(d, "SDAM-044-U.mp4")
+                open(video, "wb").close()
+                opt = types.SimpleNamespace(
+                    out_dir=None, tag_lang=False, keep=3, overwrite=False,
+                    no_duration=True, source="javzimu,avsubtitles",
+                    prefer_langs=["zh-CN", "zh-TW"], probe_limit=6,
+                    min_score=90, dry_run=False, tries=3, bom=False, verbose=0)
+                routes = {"https://x/ja.srt": _make_srt(40, "これはテストです"),
+                          "https://x/other.srt": _make_srt(80)}
+                res = cli.process_video(video, opt, FakeHttp(routes))
+                first = open(os.path.join(d, "SDAM-044-U.srt"), "rb").read()
+        finally:
+            cli.avsubtitles_search, cli.javzimu_search, cli._GOOGLE_API_KEY = orig_av, orig_j, orig_key
+            cli.translate_srt_to_zh = orig_tr
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(first, _make_srt(30))  # 首份是 AV 译本，不是其他源
+
+
 class NormalizeUrlTest(unittest.TestCase):
     def test_space_and_non_ascii_encoded(self):
         u = cli._normalize_url("https://www.subtitlecat.com/subs/1682/SDAM-044-RM [Decensored] 媚薬-zh-CN.srt")

@@ -1680,11 +1680,9 @@ def process_video(video_path, opt, http):
                           key=lambda v: -(v[0]["score"] + size_bonus(len(v[1]))))
     other_ranked = other_ranked[:max(opt.keep, 1)]
 
-    # 合并顺序：AV 中文 → 其他源（按分）→ AV 译本；全局按大小去重（≤0.3KB 视为同一份）
-    if av_zh:
-        merged = av_valid + other_ranked
-    else:
-        merged = other_ranked + av_valid
+    # 合并顺序（2026-12-04 机主定）：AV 中文 ＞ AV 译本 ＞ 其他源（按分）；
+    # 顺序决定命名顺位（首份 <视频名>.srt 为播放器默认）。全局按大小去重（≤0.3KB 视为同一份）
+    merged = av_valid + other_ranked
     chosen, seen_sizes = [], []
     for v in merged:
         if any(abs(len(v[1]) - sz) <= _DEDUPE_TOLERANCE for sz in seen_sizes):

@@ -128,28 +128,74 @@ def strip_quality(s: str) -> str:
     return s
 
 
+# ---- mdc 式词表剥离：站点词 / 垃圾词 / 分集后缀（独立词元才剥）----
+SITE_WORDS = [
+    "CARIBBEANCOM", "CARIB", "1PONDO", "1PON", "PACOPACOMAMA", "PACO",
+    "10MUSUME", "KIN8TENGOKU", "TOKYO-HOT", "TOKYO_HOT", "TOKYO HOT", "THZU",
+]
+GARBAGE_WORDS = [
+    "2160P", "1440P", "1080P", "1080I", "720P", "576P", "540P", "480P", "360P",
+    "4K", "8K", "2K", "FHD", "UHD", "HD", "SD", "HQ", "60FPS",
+    "X264", "X265", "H264", "H265", "HEVC", "AVC", "BLURAY", "BDRIP", "DVDRIP",
+    "WEBDL", "WEB-DL", "AAC", "RESTORED", "WATERMARK", "WM", "UNCENSORED", "UMR",
+    "水印", "破解", "流出", "中字", "字幕", "高清", "无码", "有码",
+]
+_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)?\.(?:com|cc|net|org|info|me|tv|xyz|top|vip|la|site|online|club|pro)(?![A-Za-z0-9])",
+    re.I)
+
+
+def _strip_words(s: str, words) -> str:
+    for w in words:
+        s = re.sub(r"(?<![A-Za-z0-9])" + re.escape(w) + r"(?![A-Za-z0-9])", " ", s, flags=re.I)
+    return s
+
+
+def strip_parts(s: str) -> str:
+    """剥分集与版本后缀：-CD1 / Part2 / E02 / -C / -UC / -U / ch（mdc part 规则）"""
+    s = re.sub(r"(?i)[-_. ](?:cd|part|hd|ep|episode)[-_ ]?\d+", " ", s)
+    s = re.sub(r"(?i)(?<=\d)(?:2160|1440|1080|720|576|540|480|360)[pi](?![A-Za-z0-9])", " ", s)
+    s = re.sub(r"(?i)[-_. ]e\d{1,4}(?=[-_. ]|$)", " ", s)
+    s = re.sub(r"(?i)[-_](?:uc|u|c|ch)(?=[-_. ]|$)", " ", s)
+    s = re.sub(r"(?i)(?<=\d)ch(?=[-_. ]|$)", " ", s)
+    return s
+
+
+def _strip_zero_pad(num: str) -> str:
+    """零填充号码归一：00123/0123 → 123；001 保持（mdc studio00 规则的推广）"""
+    while len(num) > 3 and num.startswith("0"):
+        num = num[1:]
+    return num
+
+
 def extract_code(s: str):
-    """从标题里抽番号：SSNI-497 / ssni497 / SSNI-497-C → SSNI-497；
-    日期番号 041925_001-1PON / 092026-001-CARIB → 041925_001 / 092026-001（剥站点后缀）"""
+    """从标题里抽番号（mdc JAVParser 思路：专用格式在前，通用正则兜底）：
+    FC2PPV-4542868 / FC2-4542868 → FC2-PPV-4542868；日期番号 041925_001 → 原样；
+    259LUXU-1234 前缀带 3 位数字保留；SSNI_497 / SSNI.497 → SSNI-497；
+    ABC00123 → ABC-123（去零填充）；Tokyo-Hot n1234 → N1234"""
     up = s.upper()
+    m = re.search(r"(?<![A-Z0-9])FC2[-_ ]?(?:PPV)?[-_ ]?(\d{5,10})(?![0-9])", up)
+    if m:
+        num = m.group(1)
+        while len(num) > 5 and num.startswith("0"):
+            num = num[1:]
+        return f"FC2-PPV-{num}"
     m = re.search(r"(?<![0-9])(\d{6})[-_](\d{2,4})(?![0-9])", up)
     if m:
         return m.group(0)
-    m = re.search(r"(?<![A-Z0-9])FC2[-_]?PPV[-_]?(\d{5,8})(?![0-9])", up)
-    if m:
-        return f"FC2-PPV-{m.group(1)}"
-    m = re.search(r"(?<![A-Z0-9])KIN8(?:TENGOKU)?[-_]?(\d{3,5})(?![0-9])", up)
+    m = re.search(r"(?<![A-Z0-9])KIN8(?:TENGOKU)?[-_ ]?(\d{3,5})(?![0-9])", up)
     if m:
         return f"KIN8-{m.group(1)}"
-    m = re.search(r"(?<![A-Z0-9])([NK])(\d{4})(?![0-9])", up)
+    m = re.search(r"(?<![A-Z0-9])(?:TOKYO[-_ ]?HOT[-_ ]?)?(CZ|GEDO|RED|SE|K|N)[-_ ]?(\d{2,4})(?![0-9])", up)
     if m:
-        return f"{m.group(1)}{m.group(2)}"
-    m = re.search(r"(?<![A-Z0-9])([A-Z]{2,5})-?(\d{2,5})(?![A-Z0-9])", up)
+        pre, num = m.group(1), m.group(2)
+        return f"{pre}{num}" if pre in ("K", "N") else f"{pre}-{num}"
+    m = re.search(r"(?<![A-Z0-9])((?:\d{3})?[A-Z]{2,}(?:-[A-Z]{2,})*)[-_. ]?(\d{2,7})(?![0-9])(?![A-Z][0-9])", up)
     if m:
-        return f"{m.group(1)}-{m.group(2)}"
-    m = re.search(r"([A-Z]{2,5})-?(\d{2,5})", up)
+        return f"{m.group(1)}-{_strip_zero_pad(m.group(2))}"
+    m = re.search(r"([A-Z]{2,})[-_. ]?(\d{2,7})", up)
     if m:
-        return f"{m.group(1)}-{m.group(2)}"
+        return f"{m.group(1)}-{_strip_zero_pad(m.group(2))}"
     return None
 
 
@@ -166,6 +212,10 @@ def clean_title(name: str) -> str:
     s = strip_brackets(s)
     if "@" in s:
         s = s.split("@", 1)[1]
+    s = _DOMAIN_RE.sub(" ", s)
+    s = _strip_words(s, SITE_WORDS)
+    s = _strip_words(s, GARBAGE_WORDS)
+    s = strip_parts(s)
     s = strip_quality(s)
     s = re.sub(r"[_\-.]+$", "", s)
     s = re.sub(r"\s+", " ", s).strip()

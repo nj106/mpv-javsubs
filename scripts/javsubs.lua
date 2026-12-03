@@ -560,6 +560,62 @@ local function strip_quality_tags(s)
     return s
 end
 
+-- mdc 式词表剥离：站点词 / 垃圾词 / 分集后缀（独立词元才剥）
+local SITE_WORDS = {
+    "CARIBBEANCOM", "CARIB", "1PONDO", "1PON", "PACOPACOMAMA", "PACO",
+    "10MUSUME", "KIN8TENGOKU", "TOKYO-HOT", "TOKYO_HOT", "TOKYO HOT", "THZU",
+}
+local GARBAGE_WORDS = {
+    "2160P", "1440P", "1080P", "1080I", "720P", "576P", "540P", "480P", "360P",
+    "4K", "8K", "2K", "FHD", "UHD", "HD", "SD", "HQ", "60FPS",
+    "X264", "X265", "H264", "H265", "HEVC", "AVC", "BLURAY", "BDRIP", "DVDRIP",
+    "WEBDL", "WEB-DL", "AAC", "RESTORED", "WATERMARK", "WM", "UNCENSORED", "UMR",
+    "水印", "破解", "流出", "中字", "字幕", "高清", "无码", "有码",
+}
+
+local function ci_pat(word)
+    return (word:gsub(".", function(c)
+        if c:match("%a") then return "[" .. c:lower() .. c:upper() .. "]" end
+        if c:match("[%^%$%(%)%%%.%[%]%*%+%-%?]") then return "%" .. c end
+        return c
+    end))
+end
+
+local function strip_words(s, words)
+    for _, w in ipairs(words) do
+        if w:match("^[%w%- ]+$") then
+            s = s:gsub("%f[%w]" .. ci_pat(w) .. "%f[^%w]", " ")
+        else
+            s = s:gsub(w, " ")
+        end
+    end
+    return s
+end
+
+local TLDS = { "com", "cc", "net", "org", "info", "me", "tv", "xyz", "top", "vip", "la", "site", "online", "club", "pro" }
+local function strip_domains(s)
+    for _, tld in ipairs(TLDS) do
+        s = s:gsub("%f[%w]%a[%w]*%." .. tld .. "%f[^%w]", " ")
+        s = s:gsub("%f[%w]%a[%w]*%-%a[%w]*%." .. tld .. "%f[^%w]", " ")
+    end
+    return s
+end
+
+local function strip_parts(s)
+    for _, w in ipairs({ "cd", "part", "hd", "ep", "episode" }) do
+        s = s:gsub("[-_. ]" .. ci_pat(w) .. "[-_ ]?%d+", " ")
+    end
+    for _, r in ipairs({ "2160", "1440", "1080", "720", "576", "540", "480", "360" }) do
+        s = s:gsub("(%d)" .. r .. "[PpIi]%f[^%w]", "%1 ")
+    end
+    s = s:gsub("[-_. ][Ee]%d%d?%d?%d?%f[^%w]", " ")
+    for _, w in ipairs({ "uc", "ch", "u", "c" }) do
+        s = s:gsub("[-_]" .. ci_pat(w) .. "%f[^%w]", " ")
+    end
+    s = s:gsub("(%d)" .. ci_pat("ch") .. "%f[^%w]", "%1 ")
+    return s
+end
+
 local function strip_brackets(s)
     local patterns = { { "%[", "%]" }, { "【", "】" }, { "(", ")" }, { "（", "）" } }
     for _, p in ipairs(patterns) do
@@ -577,9 +633,26 @@ local function strip_brackets(s)
     return s
 end
 
--- 从标题里抽番号，如 abp-123 / SSNI497 / IPX-001-C；日期番号 041925_001-1PON → 041925_001
+-- 从标题里抽番号（mdc JAVParser 思路：专用格式在前，通用正则兜底）
+local function strip_zero_pad(num)
+    while #num > 3 and num:sub(1, 1) == "0" do num = num:sub(2) end
+    return num
+end
+
 local function extract_jav_code(s)
     local up = s:upper()
+    -- FC2（PPV 可省）
+    local fa, fb, fnum = up:find("FC2[-_ ]?PPV[-_ ]?(%d%d%d%d%d+)")
+    if not fa then fa, fb, fnum = up:find("FC2[-_ ]?(%d%d%d%d%d+)") end
+    if fa then
+        local prev = (fa > 1) and up:sub(fa - 1, fa - 1) or ""
+        local nxt = up:sub(fb + 1, fb + 1)
+        if not prev:match("%w") and not nxt:match("%d") then
+            while #fnum > 5 and fnum:sub(1, 1) == "0" do fnum = fnum:sub(2) end
+            return "FC2-PPV-" .. fnum
+        end
+    end
+    -- 日期番号
     local da, db = up:find("%d%d%d%d%d%d[%-_]%d%d%d?%d?")
     if da then
         local prev = (da > 1) and up:sub(da - 1, da - 1) or ""
@@ -588,15 +661,9 @@ local function extract_jav_code(s)
             return up:sub(da, db)
         end
     end
-    local fa, fb, fdigits = up:find("FC2[%-_]?PPV[%-_]?(%d%d%d%d%d%d?%d?%d?)")
-    if fa then
-        local prev = (fa > 1) and up:sub(fa - 1, fa - 1) or ""
-        local nxt = up:sub(fb + 1, fb + 1)
-        if not prev:match("%w") and not nxt:match("%d") then
-            return "FC2-PPV-" .. fdigits
-        end
-    end
-    local ka, kb, kdigits = up:find("KIN8[%-_]?(%d%d%d%d?%d?)")
+    -- KIN8
+    local ka, kb, kdigits = up:find("KIN8[%-_ ]?(%d%d%d%d?%d?)")
+    if not ka then ka, kb, kdigits = up:find("KIN8TENGOKU[%-_ ]?(%d%d%d%d?%d?)") end
     if ka then
         local prev = (ka > 1) and up:sub(ka - 1, ka - 1) or ""
         local nxt = up:sub(kb + 1, kb + 1)
@@ -604,29 +671,73 @@ local function extract_jav_code(s)
             return "KIN8-" .. kdigits
         end
     end
-    local ta, tb, tletter, tdigits = up:find("([NK])(%d%d%d%d)")
-    if ta then
-        local prev = (ta > 1) and up:sub(ta - 1, ta - 1) or ""
-        local nxt = up:sub(tb + 1, tb + 1)
-        if not prev:match("%w") and not nxt:match("%d") then
-            return tletter .. tdigits
+    -- Tokyo-Hot / 单字母厂牌
+    for _, pre in ipairs({ "CZ", "GEDO", "RED", "SE", "K", "N" }) do
+        local pos = 1
+        while true do
+            local a, b, num = up:find(pre .. "[-_ ]?(%d%d%d?%d?)", pos)
+            if not a then break end
+            local prev = (a > 1) and up:sub(a - 1, a - 1) or ""
+            local nxt = up:sub(b + 1, b + 1)
+            if not prev:match("%w") and not nxt:match("%d") then
+                if pre == "K" or pre == "N" then return pre .. num end
+                return pre .. "-" .. num
+            end
+            pos = a + 1
         end
     end
+    -- 通用番号：前缀可带 3 位数字、可含连字符段；号码去零填充
     local pos = 1
-    local fallback = nil
     while pos <= #up do
-        local a, b, letters, digits = up:find("(%u%u%u?%u?%u?)%-?(%d%d%d?%d?%d?)", pos)
+        local a, b, pre = up:find("(%u%u+)", pos)
         if not a then break end
-        local prev = (a > 1) and up:sub(a - 1, a - 1) or ""
-        local nxt = up:sub(b + 1, b + 1)
-        local code = letters .. "-" .. digits
-        if not prev:match("%w") and not nxt:match("%w") then
-            return code
+        local start = a
+        if a > 3 then
+            local d3 = up:sub(a - 3, a - 1)
+            local p4 = up:sub(a - 4, a - 4)
+            if d3:match("^%d%d%d$") and not p4:match("%w") then
+                pre = d3 .. pre
+                start = a - 3
+            end
         end
-        if not fallback then fallback = code end
-        pos = a + 1
+        local prev = (start > 1) and up:sub(start - 1, start - 1) or ""
+        if prev:match("%w") then
+            pos = a + 1
+        else
+            local e = b
+            while true do
+                local sa, sb, seg = up:find("^-(%u%u+)", e + 1)
+                if not sa then break end
+                local after = up:sub(sb + 1, sb + 2)
+                if after:match("^[-_. ]?%d") then
+                    pre = pre .. "-" .. seg
+                    e = sb
+                else
+                    break
+                end
+            end
+            local na, nb, num = up:find("^[-_. ]?(%d%d+)", e + 1)
+            if na then
+                local nxt = up:sub(nb + 1, nb + 1)
+                local nxt2 = up:sub(nb + 2, nb + 2)
+                if nxt:match("%u") and nxt2:match("%d") then
+                    pos = a + 1
+                else
+                    if #num > 7 then num = num:sub(1, 7) end
+                    return pre .. "-" .. strip_zero_pad(num)
+                end
+            else
+                pos = a + 1
+            end
+        end
     end
-    return fallback
+    -- 兜底宽松匹配
+    local fa2, fb2, fpre, fnum2 = up:find("(%u%u+)[-_. ]?(%d%d+)")
+    if fa2 then
+        if #fnum2 > 7 then fnum2 = fnum2:sub(1, 7) end
+        return fpre .. "-" .. strip_zero_pad(fnum2)
+    end
+    return nil
 end
 
 -- 复刻原插件的 CleanTitle()
@@ -642,6 +753,10 @@ local function clean_title(raw)
     -- 去掉 xxx.com@ 这类站点前缀
     local at = s:match("^.-@(.+)$")
     if at then s = at end
+    s = strip_domains(s)
+    s = strip_words(s, SITE_WORDS)
+    s = strip_words(s, GARBAGE_WORDS)
+    s = strip_parts(s)
     s = strip_quality_tags(s)
     s = s:gsub("[_%-%.]+$", "")
     s = s:gsub("%s+", " ")

@@ -588,6 +588,14 @@ local function extract_jav_code(s)
             return up:sub(da, db)
         end
     end
+    local fa, fb, fdigits = up:find("FC2[%-_]?PPV[%-_]?(%d%d%d%d%d%d?%d?%d?)")
+    if fa then
+        local prev = (fa > 1) and up:sub(fa - 1, fa - 1) or ""
+        local nxt = up:sub(fb + 1, fb + 1)
+        if not prev:match("%w") and not nxt:match("%d") then
+            return "FC2-PPV-" .. fdigits
+        end
+    end
     local ka, kb, kdigits = up:find("KIN8[%-_]?(%d%d%d%d?%d?)")
     if ka then
         local prev = (ka > 1) and up:sub(ka - 1, ka - 1) or ""

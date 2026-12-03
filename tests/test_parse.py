@@ -95,6 +95,9 @@ def main():
         ("Tokyo-Hot-n1234.mp4", "N1234"),
         ("tokyo-hot-k1234.mp4", "K1234"),
         ("kin8-1234.mp4", "KIN8-1234"),
+        ("rh2048.com@FC2PPV-4542868.mp4", "FC2-PPV-4542868"),
+        ("FC2-PPV-1234567.mp4", "FC2-PPV-1234567"),
+        ("FC2_PPV_7654321.mkv", "FC2-PPV-7654321"),
         ("Game.of.Thrones.S01E02.mkv", "Game.of.Thrones.S01E02"),
     ]
     for fn, want in cases:

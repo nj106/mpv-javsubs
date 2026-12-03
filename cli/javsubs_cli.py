@@ -390,6 +390,15 @@ def probe_duration(path: str):
 # ----------------------------------------------------------------------------
 # HTTP
 # ----------------------------------------------------------------------------
+def _normalize_url(url: str) -> str:
+    """百分号编码 URL 路径/查询中的空格与非 ASCII 字符（保留已有 %XX 不重复编码）。
+    SubtitleCat 等站点的字幕直链含裸空格与日文文件名，不编码会被 http.client 拒绝。"""
+    parts = urllib.parse.urlsplit(url)
+    path = urllib.parse.quote(parts.path, safe="/%:@!$&'()*+,;=~")
+    query = urllib.parse.quote(parts.query, safe="=&%+")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
+
+
 class Http:
     def __init__(self, timeout=20, proxy=None):
         handlers = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
@@ -402,7 +411,7 @@ class Http:
         self.timeout = timeout
 
     def get(self, url: str, referer=None, headers=None):
-        req = urllib.request.Request(url, headers={
+        req = urllib.request.Request(_normalize_url(url), headers={
             "User-Agent": UA,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Accept": "*/*",
@@ -417,7 +426,7 @@ class Http:
 
     def post_json(self, url: str, payload, referer=None):
         req = urllib.request.Request(
-            url,
+            _normalize_url(url),
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "User-Agent": UA,

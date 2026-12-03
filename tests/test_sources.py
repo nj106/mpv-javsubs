@@ -100,6 +100,23 @@ def _javzimu_403():
         io.BytesIO(json.dumps(JAVZIMU_CAPTCHA).encode()))
 
 
+class NormalizeUrlTest(unittest.TestCase):
+    def test_space_and_non_ascii_encoded(self):
+        u = cli._normalize_url("https://www.subtitlecat.com/subs/1682/SDAM-044-RM [Decensored] 媚薬-zh-CN.srt")
+        self.assertNotIn(" ", u)
+        self.assertIn("%20", u)
+        self.assertIn("%E5%AA%9A", u)
+
+    def test_existing_encoding_preserved(self):
+        u = cli._normalize_url("https://www.subtitlecat.com/subs/1665/SDAM-044-RM%20%5BDecensored%5D.html")
+        self.assertIn("%20%5BDecensored%5D", u)
+        self.assertNotIn("%2520", u)
+
+    def test_query_kept(self):
+        u = cli._normalize_url("https://example.com/api/download?cid=1&ext=srt")
+        self.assertEqual(u, "https://example.com/api/download?cid=1&ext=srt")
+
+
 class JavzimuParseTest(unittest.TestCase):
     def setUp(self):
         cli._JAVZIMU_VERIFY.clear()

@@ -687,107 +687,94 @@ def _javzimu_fetch(http, query, token=None):
 
 
 # ----------------------------------------------------------------------------
-# javzimu Turnstile 求解（本地求解器，局域网）
-# 站点按出口 IP 分级：图片验证码档走下面的 SVG 求解；Turnstile 档
-# （turnstile_required / captcha_blocked）时前端渲染 Turnstile 控件，
-# token 经 X-Turnstile-Token 头随搜索提交（2026-12-03 前端包实证）。
-# 求解器须与本进程同出口 IP（token/配额按 IP 计），故部署在 NAS 局域网。
+# javzimu 浏览器模式（本地求解器的真实浏览器搜索）
+# 站点按客户端指纹分级：Python 客户端被升到 Turnstile 档时，同一出口 IP
+# 的真实浏览器搜索并不被门；合成页求解的 token 过不了其 siteverify
+# （2026-12-03 NAS 实测）。故 Turnstile 档时改走求解器的 /javzimu_search：
+# 真实浏览器页面内 fetch 搜索接口，被门时在真实页面解控件重试。
+# 浏览器搜索成功后本轮扫描后续 javzimu 搜索全走浏览器模式。
 # JAVZIMU_SOLVER_URL 未配置时整条路径关闭，行为与旧版一致（熔断冷却）。
 # ----------------------------------------------------------------------------
 _JAVZIMU_SOLVER_URL = os.environ.get("JAVZIMU_SOLVER_URL", "").rstrip("/")
-_JAVZIMU_SITEKEY = os.environ.get("JAVZIMU_SITEKEY", "0x4AAAAAACKWxiPEsfEqS_SL")
-_JAVZIMU_TOKEN_TRIES = {"n": 0}
-_JAVZIMU_TOKEN_MAX = 1             # 单次扫描最多求解一次（成功即换搜索配额）
-_JAVZIMU_TOKEN_COOLDOWN_S = 3600   # token 路径失败后的冷却（实测封锁约 1–1.5 小时）
+_JAVZIMU_BROWSER_MODE = {"on": False}
+_JAVZIMU_BROWSER_COOLDOWN_S = 3600  # 浏览器搜索仍被门后的冷却（实测封锁约 1–1.5 小时）
 
 
-def _solver_get(url):
+def _solver_get(url, timeout=20):
     """求解器在局域网，直连不走代理 → (status, body_text)。"""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url, timeout=20) as r:
+        with opener.open(url, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
 
 
-def _javzimu_solve_turnstile():
-    """经本地求解器取 Turnstile token → (token, solver_ok)。
-    solver_ok=False 表示求解器不可达；token=None 且 solver_ok=True 表示求解失败。"""
+def _javzimu_solver_search(query):
+    """经求解器浏览器搜索 → (data, serr)。
+    serr: None 成功 / solver_down 求解器不可达 / gated 仍被 Turnstile 门 /
+    captcha 被图片验证码门 / rate 请求过频。"""
     if not _JAVZIMU_SOLVER_URL:
-        return None, False
+        return None, "solver_down"
+    _javzimu_pace()
     try:
-        q = urllib.parse.urlencode({"url": JAVZIMU_BASE + "/", "sitekey": _JAVZIMU_SITEKEY})
-        status, body = _solver_get(f"{_JAVZIMU_SOLVER_URL}/turnstile?{q}")
-        task_id = json.loads(body).get("task_id") if status == 202 else None
-        if not task_id:
-            return None, True
+        q = urllib.parse.urlencode({"name": query})
+        status, body = _solver_get(f"{_JAVZIMU_SOLVER_URL}/javzimu_search?{q}", timeout=150)
+        outer = json.loads(body)
+        if status != 200 or not isinstance(outer, dict) or "body" not in outer:
+            return None, "solver_down"
+        if outer.get("status") == 429:
+            return None, "rate"
+        data = json.loads(outer["body"])
     except Exception:
-        return None, False
-    for _ in range(16):  # 最多等约 80 秒（实测 15–25 秒出 token）
-        time.sleep(5)
-        try:
-            status, body = _solver_get(f"{_JAVZIMU_SOLVER_URL}/result?id={task_id}")
-        except Exception:
-            return None, False
-        if status == 422 or body.strip() == "CAPTCHA_FAIL":
-            return None, True
-        if body.strip() == "CAPTCHA_NOT_READY":
-            continue
-        try:
-            value = json.loads(body).get("value")
-        except Exception:
-            continue
-        if value and value != "CAPTCHA_FAIL":
-            return value, True
-        if value == "CAPTCHA_FAIL":
-            return None, True
-    return None, True
+        return None, "solver_down"
+    gate = _javzimu_gate(data) if isinstance(data, dict) else None
+    if gate == "turnstile":
+        return None, "gated"
+    if gate == "captcha":
+        return None, "captcha"
+    return data, None
 
 
-def _javzimu_turnstile_retry(http, query):
-    """Turnstile 档：取 token 带头重试搜索 → (items, err)。
-    err 为「JAV字幕 需要验证码」时交回上层走图片验证码路径。"""
+def _javzimu_browser_search(query):
+    """浏览器模式单次搜索 → (items, err)；err 为需要验证码时交回上层。"""
     with _JAVZIMU_LOCK:
-        if _JAVZIMU_QUOTA["remaining"] > 0:
-            # 本地认为还有配额（另一线程刚解开验证）：先直接搜
-            data, err = _javzimu_fetch(http, query)
-            if err:
-                if err == "JAV字幕 请求过频":
-                    _javzimu_set_cooldown()
-                return [], err
-            items, perr = parse_javzimu_search(data, query)
-            if perr is None:
-                _JAVZIMU_QUOTA["remaining"] -= 1
-                return items, perr
-            if perr != "JAV字幕 需要人机验证":
-                return items, perr
-            # 服务端已升级到 Turnstile 档、本地配额作废：落到下面的 token 路径
-            _JAVZIMU_QUOTA["remaining"] = 0
-        if _JAVZIMU_TOKEN_TRIES["n"] >= _JAVZIMU_TOKEN_MAX:
-            _javzimu_set_cooldown(_JAVZIMU_TOKEN_COOLDOWN_S)
-            return [], "JAV字幕 需要人机验证"
-        _JAVZIMU_TOKEN_TRIES["n"] += 1
-        token, solver_ok = _javzimu_solve_turnstile()
-        if not solver_ok:
+        data, serr = _javzimu_solver_search(query)
+        if serr == "solver_down":
             _javzimu_set_cooldown()
             return [], "JAV字幕 需要人机验证"
-        if not token:
-            _javzimu_set_cooldown(_JAVZIMU_TOKEN_COOLDOWN_S)
+        if serr == "gated":
+            _javzimu_set_cooldown(_JAVZIMU_BROWSER_COOLDOWN_S)
             return [], "JAV字幕 需要人机验证"
-        data, err = _javzimu_fetch(http, query, token=token)
-        if err:
-            if err == "JAV字幕 请求过频":
-                _javzimu_set_cooldown()
-            return [], err
+        if serr == "rate":
+            _javzimu_set_cooldown()
+            return [], "JAV字幕 请求过频"
+        if serr == "captcha":
+            return [], "JAV字幕 需要验证码"
         items, perr = parse_javzimu_search(data, query)
         if perr == "JAV字幕 需要人机验证":
-            _javzimu_set_cooldown(_JAVZIMU_TOKEN_COOLDOWN_S)
+            _javzimu_set_cooldown(_JAVZIMU_BROWSER_COOLDOWN_S)
             return [], perr
         if perr is None:
-            _JAVZIMU_QUOTA["remaining"] = max((data.get("remaining") or 5) - 1, 0)
+            _JAVZIMU_BROWSER_MODE["on"] = True
             _JAVZIMU_FAILS["n"] = 0
         return items, perr
+
+
+def _javzimu_browser_flow(http, query):
+    """Turnstile 档入口：浏览器搜索；也被图片验证码门时先解验证码再重试。"""
+    items, perr = _javzimu_browser_search(query)
+    if perr != "JAV字幕 需要验证码":
+        return items, perr
+    with _JAVZIMU_LOCK:
+        if _JAVZIMU_VERIFY.is_set():
+            return [], "JAV字幕 需要人机验证"
+        if _JAVZIMU_QUOTA["remaining"] <= 0 and not _javzimu_solve_captcha(http):
+            _JAVZIMU_FAILS["n"] += 1
+            if _JAVZIMU_FAILS["n"] >= 2:
+                _javzimu_set_cooldown()
+            return [], "JAV字幕 验证码验证失败"
+    return _javzimu_browser_search(query)
 
 
 def _javzimu_solve_captcha(http):
@@ -830,6 +817,8 @@ def javzimu_search(http, query):
         return [], "JAV字幕 冷却中"
     if _JAVZIMU_VERIFY.is_set():
         return [], "JAV字幕 需要人机验证"
+    if _JAVZIMU_BROWSER_MODE["on"]:
+        return _javzimu_browser_flow(http, query)
     data, err = _javzimu_fetch(http, query)
     if err:
         if err == "JAV字幕 请求过频":
@@ -837,10 +826,7 @@ def javzimu_search(http, query):
         return [], err
     items, perr = parse_javzimu_search(data, query)
     if perr == "JAV字幕 需要人机验证":
-        items, perr = _javzimu_turnstile_retry(http, query)
-        if perr != "JAV字幕 需要验证码":
-            return items, perr
-        # token 后落到图片验证码档：继续走下面的验证码路径
+        return _javzimu_browser_flow(http, query)
     elif perr != "JAV字幕 需要验证码":
         if _JAVZIMU_QUOTA["remaining"] > 0:
             _JAVZIMU_QUOTA["remaining"] -= 1
@@ -861,7 +847,7 @@ def javzimu_search(http, query):
         return [], err
     items, perr = parse_javzimu_search(data, query)
     if perr == "JAV字幕 需要人机验证":
-        return _javzimu_turnstile_retry(http, query)
+        return _javzimu_browser_flow(http, query)
     if perr is None and _JAVZIMU_QUOTA["remaining"] > 0:
         _JAVZIMU_QUOTA["remaining"] -= 1
     return items, perr

@@ -135,6 +135,12 @@ def extract_code(s: str):
     m = re.search(r"(?<![0-9])(\d{6})[-_](\d{2,4})(?![0-9])", up)
     if m:
         return m.group(0)
+    m = re.search(r"(?<![A-Z0-9])KIN8(?:TENGOKU)?[-_]?(\d{3,5})(?![0-9])", up)
+    if m:
+        return f"KIN8-{m.group(1)}"
+    m = re.search(r"(?<![A-Z0-9])([NK])(\d{4})(?![0-9])", up)
+    if m:
+        return f"{m.group(1)}{m.group(2)}"
     m = re.search(r"(?<![A-Z0-9])([A-Z]{2,5})-?(\d{2,5})(?![A-Z0-9])", up)
     if m:
         return f"{m.group(1)}-{m.group(2)}"

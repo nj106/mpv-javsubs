@@ -588,6 +588,22 @@ local function extract_jav_code(s)
             return up:sub(da, db)
         end
     end
+    local ka, kb, kdigits = up:find("KIN8[%-_]?(%d%d%d%d?%d?)")
+    if ka then
+        local prev = (ka > 1) and up:sub(ka - 1, ka - 1) or ""
+        local nxt = up:sub(kb + 1, kb + 1)
+        if not prev:match("%w") and not nxt:match("%d") then
+            return "KIN8-" .. kdigits
+        end
+    end
+    local ta, tb, tletter, tdigits = up:find("([NK])(%d%d%d%d)")
+    if ta then
+        local prev = (ta > 1) and up:sub(ta - 1, ta - 1) or ""
+        local nxt = up:sub(tb + 1, tb + 1)
+        if not prev:match("%w") and not nxt:match("%d") then
+            return tletter .. tdigits
+        end
+    end
     local pos = 1
     local fallback = nil
     while pos <= #up do

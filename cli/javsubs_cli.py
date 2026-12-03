@@ -654,10 +654,12 @@ def parse_javzimu_search(data, query):
     return items, None
 
 
-def _javzimu_pace():
-    """搜索节流：与上次搜索间隔不足 _JAVZIMU_MIN_INTERVAL 秒则等待。"""
+def _javzimu_pace(browser=False):
+    """搜索节流：与上次搜索间隔不足则等待。浏览器模式 45 秒（站点按窗口给
+    浏览器配额，突发会触发 Turnstile 档）；Python 模式 _JAVZIMU_MIN_INTERVAL。"""
+    interval = 45.0 if browser else _JAVZIMU_MIN_INTERVAL
     with _JAVZIMU_LOCK:
-        wait = _JAVZIMU_MIN_INTERVAL - (time.monotonic() - _JAVZIMU_LAST["t"])
+        wait = interval - (time.monotonic() - _JAVZIMU_LAST["t"])
         if wait > 0:
             time.sleep(wait)
         _JAVZIMU_LAST["t"] = time.monotonic()
@@ -716,10 +718,10 @@ def _javzimu_solver_search(query):
     captcha 被图片验证码门 / rate 请求过频。"""
     if not _JAVZIMU_SOLVER_URL:
         return None, "solver_down"
-    _javzimu_pace()
+    _javzimu_pace(browser=True)
     try:
         q = urllib.parse.urlencode({"name": query})
-        status, body = _solver_get(f"{_JAVZIMU_SOLVER_URL}/javzimu_search?{q}", timeout=240)
+        status, body = _solver_get(f"{_JAVZIMU_SOLVER_URL}/javzimu_search?{q}", timeout=300)
         outer = json.loads(body)
         if status != 200 or not isinstance(outer, dict) or "body" not in outer:
             return None, "solver_down"
@@ -750,8 +752,7 @@ def _javzimu_browser_search(query):
             _javzimu_set_cooldown()
             return [], "JAV字幕 需要人机验证"
         if serr == "gated":
-            _javzimu_set_cooldown(_JAVZIMU_BROWSER_COOLDOWN_S)
-            return [], "JAV字幕 需要人机验证"
+            return [], "JAV字幕 配额等待"
         if serr == "rate":
             _javzimu_set_cooldown()
             return [], "JAV字幕 请求过频"
@@ -759,8 +760,7 @@ def _javzimu_browser_search(query):
             return [], "JAV字幕 需要验证码"
         items, perr = parse_javzimu_search(data, query)
         if perr == "JAV字幕 需要人机验证":
-            _javzimu_set_cooldown(_JAVZIMU_BROWSER_COOLDOWN_S)
-            return [], perr
+            return [], "JAV字幕 配额等待"
         if perr is None:
             _JAVZIMU_BROWSER_MODE["on"] = True
             _JAVZIMU_FAILS["n"] = 0
@@ -768,8 +768,17 @@ def _javzimu_browser_search(query):
 
 
 def _javzimu_browser_flow(http, query):
-    """Turnstile 档入口：浏览器搜索；也被图片验证码门时先解验证码再重试。"""
+    """Turnstile 档入口：浏览器搜索；被门时等 120 秒（配额窗口再生）重试一次，
+    仍被门才冷却 1 小时；也被图片验证码门时先解验证码再重试。"""
     items, perr = _javzimu_browser_search(query)
+    if perr == "JAV字幕 配额等待":
+        time.sleep(120)
+        items, perr = _javzimu_browser_search(query)
+        if perr == "JAV字幕 配额等待":
+            _javzimu_set_cooldown(_JAVZIMU_BROWSER_COOLDOWN_S)
+            return [], "JAV字幕 需要人机验证"
+        if perr != "JAV字幕 需要验证码":
+            return items, perr
     if perr != "JAV字幕 需要验证码":
         return items, perr
     with _JAVZIMU_LOCK:

@@ -1207,13 +1207,13 @@ _TRANSLATE_BATCH = 40
 
 
 def _gemini_translate_batch(http, texts):
-    """一批日文字幕行 → 简中行列表（等长）。失败抛异常。"""
-    numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
+    """一批日文字幕行 → 简中行列表（等长）。缺行时逐条补译，仍缺抛异常。"""
+    numbered = "\n".join(f"[{i + 1}] {t}" for i, t in enumerate(texts))
     payload = {
         "model": _GOOGLE_TRANSLATE_MODEL,
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": "你是字幕翻译。把用户给出的日文字幕逐行译成简体中文，口语自然、人名地名保留常用译法。严格按原编号逐行输出，格式为「编号. 译文」，不要解释、不要合并或拆分行。"},
+            {"role": "system", "content": "你是字幕翻译。把用户给出的日文字幕逐行译成简体中文，口语自然、人名地名保留常用译法。每行以 [编号] 开头，输出保持同样的 [编号] 标记与行数，一行一条译文，不要解释、不要合并或拆分行。"},
             {"role": "user", "content": numbered},
         ],
     }
@@ -1222,12 +1222,27 @@ def _gemini_translate_batch(http, texts):
         headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
     data = json.loads(raw.decode("utf-8", "replace"))
     content = data["choices"][0]["message"]["content"]
-    out = {}
+    out, last = {}, None
     for line in content.splitlines():
-        m = re.match(r"\s*(\d+)\s*[.、:：)]\s*(.*)", line)
+        m = re.match(r"\s*\[(\d+)\]\s*(.*)", line)
         if m:
-            out[int(m.group(1))] = m.group(2).strip()
-    if len(out) != len(texts):
+            last = int(m.group(1))
+            out[last] = m.group(2).strip()
+        elif last is not None and line.strip():
+            out[last] = (out[last] + " " + line.strip()).strip()
+    missing = [i for i in range(1, len(texts) + 1) if not out.get(i)]
+    for i in missing:
+        # 单条补译
+        raw1 = http.post_json(
+            f"{_GOOGLE_API_BASE}/chat/completions",
+            {"model": _GOOGLE_TRANSLATE_MODEL, "temperature": 0.2,
+             "messages": [
+                 {"role": "system", "content": "把这句日文字幕译成简体中文，只输出译文。"},
+                 {"role": "user", "content": texts[i - 1]}]},
+            headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
+        d1 = json.loads(raw1.decode("utf-8", "replace"))
+        out[i] = d1["choices"][0]["message"]["content"].strip()
+    if len(out) != len(texts) or any(not out.get(i) for i in range(1, len(texts) + 1)):
         raise ValueError(f"翻译行数不齐 {len(out)}/{len(texts)}")
     return [out[i + 1] for i in range(len(texts))]
 

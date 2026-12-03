@@ -129,7 +129,7 @@ class JaTranslateTest(unittest.TestCase):
             def post_json(self, url, payload, referer=None, headers=None):
                 import json as _j
                 return _j.dumps({"choices": [{"message": {"content":
-                    "1. 你好\n2. 谢谢"}}]}).encode()
+                    "[1] 你好\n[2] 谢谢"}}]}).encode()
         out = cli.translate_srt_ja_zh(StubHttp(), srt)
         self.assertIn("00:00:01,000 --> 00:00:02,000\n你好", out)
         self.assertIn("00:00:03,000 --> 00:00:04,000\n谢谢", out)

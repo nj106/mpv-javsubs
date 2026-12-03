@@ -226,6 +226,21 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertEqual(cli._JAVZIMU_QUOTA["remaining"], 2)  # 响应 remaining=3 - 本次 1
         self.assertFalse(cli._JAVZIMU_VERIFY.is_set())
 
+    def test_search_turnstile_stale_quota_falls_to_token(self):
+        # 本地配额未耗尽但服务端已升级：配额直搜仍撞 Turnstile 时转 token 路径
+        self._stub_solver(("tok-abc", True))
+        cli._JAVZIMU_QUOTA["remaining"] = 3
+        search_url = "https://javzimu.com/api/search?name=MDON-082"
+        http = FakeHttp({
+            search_url: [json.dumps({"turnstile_required": True, "data": []}).encode(),
+                         json.dumps({"turnstile_required": True, "data": []}).encode(),
+                         json.dumps(JAVZIMU_OK).encode()],
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(http.headers[2], {"X-Turnstile-Token": "tok-abc"})
+
     def test_search_turnstile_token_fail_cooldown_1h(self):
         self._stub_solver((None, True))
         http = FakeHttp({

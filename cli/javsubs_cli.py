@@ -750,7 +750,7 @@ def _javzimu_turnstile_retry(http, query):
     err 为「JAV字幕 需要验证码」时交回上层走图片验证码路径。"""
     with _JAVZIMU_LOCK:
         if _JAVZIMU_QUOTA["remaining"] > 0:
-            # 另一线程刚解开验证：直接用配额搜，不再求解 token
+            # 本地认为还有配额（另一线程刚解开验证）：先直接搜
             data, err = _javzimu_fetch(http, query)
             if err:
                 if err == "JAV字幕 请求过频":
@@ -759,7 +759,11 @@ def _javzimu_turnstile_retry(http, query):
             items, perr = parse_javzimu_search(data, query)
             if perr is None:
                 _JAVZIMU_QUOTA["remaining"] -= 1
-            return items, perr
+                return items, perr
+            if perr != "JAV字幕 需要人机验证":
+                return items, perr
+            # 服务端已升级到 Turnstile 档、本地配额作废：落到下面的 token 路径
+            _JAVZIMU_QUOTA["remaining"] = 0
         if _JAVZIMU_TOKEN_TRIES["n"] >= _JAVZIMU_TOKEN_MAX:
             _javzimu_set_cooldown(_JAVZIMU_TOKEN_COOLDOWN_S)
             return [], "JAV字幕 需要人机验证"

@@ -1208,6 +1208,25 @@ _GOOGLE_TRANSLATE_MODEL = os.environ.get("GOOGLE_TRANSLATE_MODEL", "gemini-3.5-f
 _TRANSLATE_BATCH = 40
 
 
+def _gemini_chat(http, payload):
+    """调 Gemini chat 接口：429/5xx 退避重试（20s、60s），共 3 次。"""
+    last = None
+    for attempt, wait in enumerate((0, 20, 60)):
+        if wait:
+            time.sleep(wait)
+        try:
+            raw = http.post_json(
+                f"{_GOOGLE_API_BASE}/chat/completions", payload,
+                headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
+            return json.loads(raw.decode("utf-8", "replace"))
+        except Exception as e:
+            last = e
+            code = getattr(e, "code", None)
+            if code is not None and code not in (429, 500, 502, 503, 504):
+                raise
+    raise last
+
+
 def _gemini_translate_batch(http, texts):
     """一批日文字幕行 → 简中行列表（等长）。缺行时逐条补译，仍缺抛异常。"""
     numbered = "\n".join(f"[{i + 1}] {t}" for i, t in enumerate(texts))
@@ -1219,10 +1238,7 @@ def _gemini_translate_batch(http, texts):
             {"role": "user", "content": numbered},
         ],
     }
-    raw = http.post_json(
-        f"{_GOOGLE_API_BASE}/chat/completions", payload,
-        headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
-    data = json.loads(raw.decode("utf-8", "replace"))
+    data = _gemini_chat(http, payload)
     content = data["choices"][0]["message"]["content"]
     out, last = {}, None
     for line in content.splitlines():
@@ -1235,14 +1251,10 @@ def _gemini_translate_batch(http, texts):
     missing = [i for i in range(1, len(texts) + 1) if not out.get(i)]
     for i in missing:
         # 单条补译
-        raw1 = http.post_json(
-            f"{_GOOGLE_API_BASE}/chat/completions",
-            {"model": _GOOGLE_TRANSLATE_MODEL, "temperature": 0.2,
+        d1 = _gemini_chat(http, {"model": _GOOGLE_TRANSLATE_MODEL, "temperature": 0.2,
              "messages": [
                  {"role": "system", "content": "把这句字幕译成简体中文，只输出译文。"},
-                 {"role": "user", "content": texts[i - 1]}]},
-            headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
-        d1 = json.loads(raw1.decode("utf-8", "replace"))
+                 {"role": "user", "content": texts[i - 1]}]})
         out[i] = d1["choices"][0]["message"]["content"].strip()
     if len(out) != len(texts) or any(not out.get(i) for i in range(1, len(texts) + 1)):
         raise ValueError(f"翻译行数不齐 {len(out)}/{len(texts)}")
@@ -1262,12 +1274,7 @@ def translate_srt_to_zh(http, srt):
     texts = [p[2] for p in parsed if p]
     translated = []
     for i in range(0, len(texts), _TRANSLATE_BATCH):
-        batch = texts[i:i + _TRANSLATE_BATCH]
-        try:
-            translated += _gemini_translate_batch(http, batch)
-        except Exception:
-            time.sleep(20)
-            translated += _gemini_translate_batch(http, batch)
+        translated += _gemini_translate_batch(http, texts[i:i + _TRANSLATE_BATCH])
     it = iter(translated)
     out_blocks = []
     for p, b in zip(parsed, blocks):

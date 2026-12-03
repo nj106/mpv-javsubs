@@ -10,6 +10,7 @@ import io
 import json
 import os
 import tempfile
+from unittest import mock
 import types
 import unittest
 import urllib.error
@@ -232,15 +233,30 @@ class JavzimuParseTest(unittest.TestCase):
         self.assertEqual(len(http.calls), calls_before)
 
     def test_search_turnstile_browser_gated_cooldown_1h(self):
-        self._stub_solver_search((None, "gated"))
+        # 被门先等配额窗口重试一次，仍被门才冷却 1 小时
+        self._stub_solver_search([(None, "gated"), (None, "gated")])
         http = FakeHttp({
             "https://javzimu.com/api/search?name=MDON-082":
                 json.dumps({"turnstile_required": True, "data": []}).encode(),
         })
-        items, err = cli.javzimu_search(http, "MDON-082")
+        with mock.patch.object(cli.time, "sleep", lambda s: None):
+            items, err = cli.javzimu_search(http, "MDON-082")
         self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
         delta = cli._javzimu_cooldown_until() - cli.time.time()
         self.assertTrue(3500 < delta < 3700, delta)  # 浏览器搜索仍被门冷却 1 小时
+
+    def test_search_turnstile_browser_gated_retry_success(self):
+        # 被门后等配额窗口重试成功则正常返回、不冷却
+        self._stub_solver_search([(None, "gated"), (JAVZIMU_OK, None)])
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082":
+                json.dumps({"turnstile_required": True, "data": []}).encode(),
+        })
+        with mock.patch.object(cli.time, "sleep", lambda s: None):
+            items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(cli._javzimu_cooldown_until(), 0.0)
 
     def test_search_turnstile_solver_down_cooldown_6h(self):
         self._stub_solver_search((None, "solver_down"))

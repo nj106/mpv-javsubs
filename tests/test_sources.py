@@ -29,6 +29,7 @@ class FakeHttp:
         self.routes = routes
         self.calls = []
         self.posts = []
+        self.headers = []
 
     def _next(self, url):
         r = self.routes[url]
@@ -38,8 +39,9 @@ class FakeHttp:
             raise r
         return r
 
-    def get(self, url, referer=None):
+    def get(self, url, referer=None, headers=None):
         self.calls.append(url)
+        self.headers.append(headers)
         return self._next(url)
 
     def post_json(self, url, payload, referer=None):
@@ -107,6 +109,9 @@ class JavzimuParseTest(unittest.TestCase):
         cli._JAVZIMU_SOLVES["n"] = 0
         cli._JAVZIMU_SOLVES["last"] = 0.0
         cli._JAVZIMU_SOLVE_MIN_INTERVAL = 0.0
+        cli._JAVZIMU_TOKEN_TRIES["n"] = 0
+        self._solver_url = cli._JAVZIMU_SOLVER_URL
+        cli._JAVZIMU_SOLVER_URL = ""  # 默认未配置求解器，token 测试内再开
         self._state_file = cli._JAVZIMU_STATE_FILE
         fd, path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
@@ -122,6 +127,8 @@ class JavzimuParseTest(unittest.TestCase):
         cli._JAVZIMU_SOLVES["n"] = 0
         cli._JAVZIMU_SOLVES["last"] = 0.0
         cli._JAVZIMU_SOLVE_MIN_INTERVAL = 120
+        cli._JAVZIMU_TOKEN_TRIES["n"] = 0
+        cli._JAVZIMU_SOLVER_URL = self._solver_url
         try:
             os.unlink(cli._JAVZIMU_STATE_FILE)
         except OSError:
@@ -198,6 +205,63 @@ class JavzimuParseTest(unittest.TestCase):
             "https://javzimu.com/api/captcha/verify",
             {"captchaId": "test-captcha-id", "answer": "KVFMD"})])
         self.assertEqual(cli._JAVZIMU_QUOTA["remaining"], 4)  # 5 - 本次搜索 1
+
+    def _stub_solver(self, result):
+        orig = cli._javzimu_solve_turnstile
+        cli._JAVZIMU_SOLVER_URL = "http://solver.test:5077"
+        cli._javzimu_solve_turnstile = lambda: result
+        self.addCleanup(setattr, cli, "_javzimu_solve_turnstile", orig)
+
+    def test_search_turnstile_token_retry_success(self):
+        self._stub_solver(("tok-abc", True))
+        search_url = "https://javzimu.com/api/search?name=MDON-082"
+        http = FakeHttp({
+            search_url: [json.dumps({"turnstile_required": True, "data": []}).encode(),
+                         json.dumps(JAVZIMU_OK).encode()],
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(http.headers[1], {"X-Turnstile-Token": "tok-abc"})
+        self.assertEqual(cli._JAVZIMU_QUOTA["remaining"], 2)  # 响应 remaining=3 - 本次 1
+        self.assertFalse(cli._JAVZIMU_VERIFY.is_set())
+
+    def test_search_turnstile_token_fail_cooldown_1h(self):
+        self._stub_solver((None, True))
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082":
+                json.dumps({"turnstile_required": True, "data": []}).encode(),
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        delta = cli._javzimu_cooldown_until() - cli.time.time()
+        self.assertTrue(3500 < delta < 3700, delta)  # token 失败冷却 1 小时
+
+    def test_search_turnstile_solver_down_cooldown_6h(self):
+        self._stub_solver((None, False))
+        http = FakeHttp({
+            "https://javzimu.com/api/search?name=MDON-082":
+                json.dumps({"turnstile_required": True, "data": []}).encode(),
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertEqual((items, err), ([], "JAV字幕 需要人机验证"))
+        delta = cli._javzimu_cooldown_until() - cli.time.time()
+        self.assertTrue(21500 < delta < 21700, delta)  # 求解器不可达回落 6 小时
+
+    def test_search_turnstile_token_then_captcha(self):
+        self._stub_solver(("tok-abc", True))
+        search_url = "https://javzimu.com/api/search?name=MDON-082"
+        http = FakeHttp({
+            search_url: [json.dumps({"turnstile_required": True, "data": []}).encode(),
+                         _javzimu_403(), json.dumps(JAVZIMU_OK).encode()],
+            "https://javzimu.com/api/captcha/challenge": _javzimu_challenge_body(),
+            "https://javzimu.com/api/captcha/verify":
+                json.dumps({"success": True, "remaining": 5}).encode(),
+        })
+        items, err = cli.javzimu_search(http, "MDON-082")
+        self.assertIsNone(err)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(http.headers[1], {"X-Turnstile-Token": "tok-abc"})
 
     def test_search_turnstile_breaker(self):
         http = FakeHttp({

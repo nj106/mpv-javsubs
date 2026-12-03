@@ -1138,7 +1138,9 @@ def avsubtitles_search(http, query):
         except Exception:
             continue
         detail_paths = [(p_, "zh") for p_ in parse_avsub_movie(movie, "zh")[:4]]
-        detail_paths += [(p_, "ja") for p_ in parse_avsub_movie(movie, "ja")[:2]]
+        for lang_ in ("ja", "en", "ko", "es", "pt", "fr", "de", "it", "ru", "th", "vi", "id", "ms"):
+            detail_paths += [(p_, lang_) for p_ in parse_avsub_movie(movie, lang_)[:3]]
+        detail_paths = detail_paths[:14]
         for detail_path, dlang in detail_paths:
             try:
                 time.sleep(0.5)
@@ -1154,8 +1156,8 @@ def avsubtitles_search(http, query):
                        f"?subid={d['subid']}&revid={d['revid']}")
             cand = {
                 "source": "AVSubtitles",
-                "name": d["name"] or f"{query} - {'Japanese' if dlang == 'ja' else 'Chinese'}",
-                "lang": "ja" if dlang == "ja" else _detect_zh_script(d["preview"]),
+                "name": d["name"] or f"{query} - {dlang}",
+                "lang": _detect_zh_script(d["preview"]) if dlang == "zh" else dlang,
                 "lang_explicit": True,
                 "ext": d["ext"],
                 "url": (f"{AVSUB_BASE}/download_sub.php"
@@ -1165,7 +1167,7 @@ def avsubtitles_search(http, query):
                 "referer": pre_url,
                 "duration": d["duration"],
             }
-            if dlang == "ja":
+            if dlang != "zh":
                 cand["translate"] = True
             cands.append(cand)
     return cands, None
@@ -1213,7 +1215,7 @@ def _gemini_translate_batch(http, texts):
         "model": _GOOGLE_TRANSLATE_MODEL,
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": "你是字幕翻译。把用户给出的日文字幕逐行译成简体中文，口语自然、人名地名保留常用译法。每行以 [编号] 开头，输出保持同样的 [编号] 标记与行数，一行一条译文，不要解释、不要合并或拆分行。"},
+            {"role": "system", "content": "你是字幕翻译。把用户给出的字幕逐行译成简体中文，口语自然、人名地名保留常用译法。每行以 [编号] 开头，输出保持同样的 [编号] 标记与行数，一行一条译文，不要解释、不要合并或拆分行。"},
             {"role": "user", "content": numbered},
         ],
     }
@@ -1237,7 +1239,7 @@ def _gemini_translate_batch(http, texts):
             f"{_GOOGLE_API_BASE}/chat/completions",
             {"model": _GOOGLE_TRANSLATE_MODEL, "temperature": 0.2,
              "messages": [
-                 {"role": "system", "content": "把这句日文字幕译成简体中文，只输出译文。"},
+                 {"role": "system", "content": "把这句字幕译成简体中文，只输出译文。"},
                  {"role": "user", "content": texts[i - 1]}]},
             headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
         d1 = json.loads(raw1.decode("utf-8", "replace"))
@@ -1247,8 +1249,8 @@ def _gemini_translate_batch(http, texts):
     return [out[i + 1] for i in range(len(texts))]
 
 
-def translate_srt_ja_zh(http, srt):
-    """把 SRT 文本的日文逐条译成简中，时间轴与编号不变。"""
+def translate_srt_to_zh(http, srt):
+    """把 SRT 文本逐条译成简中（源语种自动识别），时间轴与编号不变。"""
     blocks = re.split(r"\n\s*\n", srt.strip())
     parsed = []
     for b in blocks:
@@ -1569,78 +1571,119 @@ def process_video(video_path, opt, http):
         if e:
             errs.append(e)
 
-    # 非中文候选提前剔除：保留简中/繁中，以及可日译中的日文候选（内容语种在下载后还会再验一道）
-    zh_items = [it for it in items if it.get("lang") in ("zh-CN", "zh-TW")
-                or (it.get("translate") and _GOOGLE_API_KEY)]
-    if len(zh_items) < len(items):
-        errs.append(f"非中文候选已剔除 {len(items) - len(zh_items)} 条")
-    items = zh_items
+    # 策略（2026-12-04）：AVSubtitles 优先直下——有中文全下中文，无中文则全部语种
+    # 下载并翻译为简中，不做评分排名（人工筛选）；其他源按既定策略评分筛选。
+    av_items = [it for it in items if it.get("source") == "AVSubtitles"]
+    other_items = [it for it in items if it.get("source") != "AVSubtitles"]
 
-    if not items:
+    zh_others = [it for it in other_items if it.get("lang") in ("zh-CN", "zh-TW")]
+    if len(zh_others) < len(other_items):
+        errs.append(f"非中文候选已剔除 {len(other_items) - len(zh_others)} 条")
+    code = extract_code(query)
+    scored_others = score_items(zh_others, query, code, vdur) if zh_others else []
+    if av_items:
+        score_items(av_items, query, code, vdur)  # 仅供去重/排序参考，不设门槛
+
+    av_zh = [it for it in av_items if it.get("lang") in ("zh-CN", "zh-TW")]
+    av_zh.sort(key=lambda it: (it["lang"] != "zh-CN",
+                               abs(vdur - it["duration"]) if (vdur and it.get("duration")) else 1e9))
+    if av_zh:
+        av_pool = av_zh
+    else:
+        av_pool = [it for it in av_items if it.get("translate") and _GOOGLE_API_KEY]
+        if av_items and not _GOOGLE_API_KEY:
+            errs.append("AVSubtitles 无中文字幕且未配翻译密钥")
+
+    if not av_pool and not scored_others:
         res["status"] = "FAIL"
         res["detail"] = "未找到字幕" + (f"（{'; '.join(errs)}）" if errs else "")
         return res
 
-    code = extract_code(query)
-    items = score_items(items, query, code, vdur)
-    if opt.min_score and items[0]["score"] < opt.min_score:
-        res["status"] = "FAIL"
-        res["detail"] = f"匹配度过低（最高 {items[0]['score']} < {opt.min_score}）"
-        return res
-
     if opt.dry_run:
-        best = items[0]
+        parts = []
+        if av_pool:
+            parts.append(f"AVSubtitles 直下 {len(av_pool)} 条"
+                         f"（{'中文' if av_zh else '翻译'}）")
+        if scored_others:
+            b = scored_others[0]
+            parts.append(f"其他源最佳 {b['source']} {b['name']} score={b['score']}")
         res["status"] = "DRY"
-        res["detail"] = (f"{best['source']} {best['name']} [{best['ext']}/{best['lang']}"
-                         f" score={best['score']} {best['dur_match']}] 共 {len(items)} 条候选")
+        res["detail"] = "；".join(parts)
         return res
 
-    # 逐个候选尝试下载并质检，坏的就换下一个（迅雷上确有源头就损坏的文件）
-    # 大小去重：大小两两相差 ≤0.3KB 视为同一字幕，只保留原分最高的一份
-    # 最终排名 = 原分 + 大小加分；--keep N>1 保留前 N 份，命名 <视频名>.srt、<视频名>1.srt…
-    tried, valid = [], []
-    pool = items[:opt.tries] if opt.keep <= 1 else [
-        c for c in items if not opt.min_score or c["score"] >= opt.min_score][:max(opt.tries, opt.keep * 4)]
-    for cand in pool:
+    if not av_pool and opt.min_score and scored_others[0]["score"] < opt.min_score:
+        res["status"] = "FAIL"
+        res["detail"] = f"匹配度过低（最高 {scored_others[0]['score']} < {opt.min_score}）"
+        return res
+
+    tried = []
+
+    def try_download(cand):
         try:
             if cand.get("pre_url"):
                 http.get(cand["pre_url"], referer=cand.get("pre_referer"))
             raw = http.get(cand["url"], referer=cand.get("referer"))
         except Exception as e:
             tried.append(f"{cand['source']} 下载失败: {e}")
-            continue
+            return None
         if not raw:
             tried.append(f"{cand['source']} 内容为空")
-            continue
+            return None
         raw, ext = maybe_unzip(raw, cand["ext"])
         srt, enc = to_srt(raw, ext)
         srt, ncues = normalize_srt(srt)
         if ncues == 0:
             tried.append(f"{cand['source']} 解析不出字幕条目")
-            continue
+            return None
         if cand.get("translate"):
             try:
-                srt = translate_srt_ja_zh(http, srt)
+                srt = translate_srt_to_zh(http, srt)
                 cand["translated"] = True
                 cand["lang"] = "zh-CN"
             except Exception as e:
-                tried.append(f"{cand['source']} 日译中失败: {e}")
-                continue
+                tried.append(f"{cand['source']} 翻译失败: {e}")
+                return None
         prob = quality_problem(srt)
         if prob:
             tried.append(f"{cand['source']} {prob}")
-            continue
+            return None
         data = b"\xef\xbb\xbf" + srt.encode("utf-8") if opt.bom else srt.encode("utf-8")
-        valid.append((cand, data, enc, ncues, srt))
-        if len(_dedupe_by_size(valid)[0]) >= max(opt.keep, 1):
-            break
+        return (cand, data, enc, ncues, srt)
 
-    # 大小去重后按 原分+大小加分 定最终排名
-    kept, dropped = _dedupe_by_size(valid)
-    if dropped:
-        tried.append(f"大小相近（≤0.3KB）去重 {dropped} 份，保留最高分")
-    ranked = sorted(kept, key=lambda v: -(v[0]["score"] + size_bonus(len(v[1]))))
-    chosen = ranked[:max(opt.keep, 1)]
+    # AVSubtitles：全部尝试下载（不设门槛、不排名截断）
+    av_valid = []
+    for cand in av_pool:
+        v = try_download(cand)
+        if v:
+            av_valid.append(v)
+
+    # 其他源：既定策略（评分门槛 + 大小去重 + 保留前 keep 份）
+    other_pool = [c for c in scored_others
+                  if not opt.min_score or c["score"] >= opt.min_score]
+    other_pool = other_pool[:max(opt.tries, opt.keep * 4)]
+    other_valid = []
+    for cand in other_pool:
+        v = try_download(cand)
+        if v:
+            other_valid.append(v)
+        if len(_dedupe_by_size(other_valid)[0]) >= max(opt.keep, 1):
+            break
+    other_kept, _ = _dedupe_by_size(other_valid)
+    other_ranked = sorted(other_kept,
+                          key=lambda v: -(v[0]["score"] + size_bonus(len(v[1]))))
+    other_ranked = other_ranked[:max(opt.keep, 1)]
+
+    # 合并顺序：AV 中文 → 其他源（按分）→ AV 译本；全局按大小去重（≤0.3KB 视为同一份）
+    if av_zh:
+        merged = av_valid + other_ranked
+    else:
+        merged = other_ranked + av_valid
+    chosen, seen_sizes = [], []
+    for v in merged:
+        if any(abs(len(v[1]) - sz) <= _DEDUPE_TOLERANCE for sz in seen_sizes):
+            continue
+        seen_sizes.append(len(v[1]))
+        chosen.append(v)
 
     saved = []
     out_dir = opt.out_dir or os.path.dirname(video_path)
@@ -1657,9 +1700,15 @@ def process_video(video_path, opt, http):
             f.write(data)
         han = sum(1 for c in srt if "\u4e00" <= c <= "\u9fff")
         bonus = size_bonus(len(data))
-        saved.append((out_path, f"{cand['source']} {cand['ext'].upper()} {cand['lang']}{'（日译中）' if cand.get('translated') else ''} "
-                                f"score={cand['score'] + bonus}(原{cand['score']}+大小{bonus}) "
-                                f"{cand['dur_match']} {han}汉字 {ncues}条 源编码={enc}"))
+        if cand["source"] == "AVSubtitles":
+            desc = (f"AVSubtitles {cand['ext'].upper()} {cand['lang']}"
+                    f"{'（译）' if cand.get('translated') else ''} 直下 "
+                    f"{han}汉字 {ncues}条 源编码={enc}")
+        else:
+            desc = (f"{cand['source']} {cand['ext'].upper()} {cand['lang']} "
+                    f"score={cand['score'] + bonus}(原{cand['score']}+大小{bonus}) "
+                    f"{cand['dur_match']} {han}汉字 {ncues}条 源编码={enc}")
+        saved.append((out_path, desc))
 
     if saved:
         res["status"] = "OK"

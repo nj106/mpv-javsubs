@@ -130,9 +130,55 @@ class JaTranslateTest(unittest.TestCase):
                 import json as _j
                 return _j.dumps({"choices": [{"message": {"content":
                     "[1] 你好\n[2] 谢谢"}}]}).encode()
-        out = cli.translate_srt_ja_zh(StubHttp(), srt)
+        out = cli.translate_srt_to_zh(StubHttp(), srt)
         self.assertIn("00:00:01,000 --> 00:00:02,000\n你好", out)
         self.assertIn("00:00:03,000 --> 00:00:04,000\n谢谢", out)
+
+
+class AvPriorityTest(unittest.TestCase):
+    def _run_av(self, av_cands, routes):
+        orig_av, orig_key = cli.avsubtitles_search, cli._GOOGLE_API_KEY
+        cli.avsubtitles_search = lambda http, q: ([dict(c) for c in av_cands], None)
+        cli._GOOGLE_API_KEY = "test-key"
+        orig_tr = cli.translate_srt_to_zh
+        cli.translate_srt_to_zh = lambda http, srt: _make_srt(30).decode("utf-8")
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                video = os.path.join(d, "SDAM-044-U.mp4")
+                open(video, "wb").close()
+                opt = types.SimpleNamespace(
+                    out_dir=None, tag_lang=False, keep=3, overwrite=False,
+                    no_duration=True, source="avsubtitles",
+                    prefer_langs=["zh-CN", "zh-TW"], probe_limit=6,
+                    min_score=90, dry_run=False, tries=3, bom=False, verbose=0)
+                res = cli.process_video(video, opt, FakeHttp(routes))
+                files = sorted(f for f in os.listdir(d) if f.endswith(".srt"))
+                return res, files
+        finally:
+            cli.avsubtitles_search, cli._GOOGLE_API_KEY = orig_av, orig_key
+            cli.translate_srt_to_zh = orig_tr
+
+    def test_av_ja_only_translated_and_saved(self):
+        ja = {"source": "AVSubtitles", "name": "SDAM-044 - Japanese", "lang": "ja",
+              "lang_explicit": True, "ext": "srt", "url": "https://x/ja.srt",
+              "duration": None, "referer": "https://www.avsubtitles.com/",
+              "translate": True}
+        res, files = self._run_av([ja], {"https://x/ja.srt": _make_srt(40, "これはテストです")})
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(files, ["SDAM-044-U.srt"])
+        self.assertIn("（译）", res["detail"])
+
+    def test_av_all_zh_downloaded(self):
+        zh1 = {"source": "AVSubtitles", "name": "SDAM-044 简体", "lang": "zh-CN",
+               "lang_explicit": True, "ext": "srt", "url": "https://x/zh1.srt",
+               "duration": None, "referer": "https://www.avsubtitles.com/"}
+        zh2 = {"source": "AVSubtitles", "name": "SDAM-044 繁体", "lang": "zh-TW",
+               "lang_explicit": True, "ext": "srt", "url": "https://x/zh2.srt",
+               "duration": None, "referer": "https://www.avsubtitles.com/"}
+        routes = {"https://x/zh1.srt": _make_srt(30), "https://x/zh2.srt": _make_srt(60)}
+        res, files = self._run_av([zh1, zh2], routes)
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(len(files), 2)
 
 
 class NormalizeUrlTest(unittest.TestCase):

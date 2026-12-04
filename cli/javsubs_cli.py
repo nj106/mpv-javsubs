@@ -530,6 +530,32 @@ def subtitlecat_search(http: Http, query: str, prefer_langs, probe_limit=6):
         entries.append({"path": href, "title": title,
                         "langs": int(lm.group(1)) if lm else 0})
 
+    if not entries:
+        time.sleep(10)
+        try:
+            html = http.get(f"{SUBCAT_BASE}/index.php?search={urllib.parse.quote(query)}").decode(
+                "utf-8", "replace")
+        except Exception as e:
+            return [], f"SubtitleCat 请求失败: {e}"
+        for m in re.finditer(r'href="([^"]*subs/[^"]*)"', html):
+            href = re.sub(r"^https?://[^/]+/", "", m.group(1)).lstrip("/")
+            if not href.endswith(".html") or href in seen:
+                continue
+            seen.add(href)
+            gt = html.find(">", m.end())
+            close = html.find("</a>", gt) if gt >= 0 else -1
+            if close < 0:
+                continue
+            title = re.sub(r"<[^>]*>", "", html[gt + 1:close]).strip()
+            if not title:
+                continue
+            row = html[close:html.find("</tr>", close) if html.find("</tr>", close) > 0 else close + 1500]
+            lm = re.search(r'Languages</span><span class="sub-table__metric-value">(\d+)', row)
+            entries.append({"path": href, "title": title,
+                            "langs": int(lm.group(1)) if lm else 0})
+    if not entries:
+        return [], "SubtitleCat 搜索页无结果条目（疑似限流/拦截页）"
+
     want = norm_code(extract_code(query) or query)
     entries.sort(key=lambda e: (want not in norm_code(e["title"]), -e["langs"]))
 

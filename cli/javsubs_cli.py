@@ -1227,14 +1227,35 @@ def _gemini_chat(http, payload):
     raise last
 
 
-def _gemini_translate_batch(http, texts):
-    """一批日文字幕行 → 简中行列表（等长）。缺行时逐条补译，仍缺抛异常。"""
+def _translate_memo(http, texts):
+    """通读全文生成翻译备忘（人物关系/称谓/专名译法），失败返回空串。"""
+    try:
+        payload = {
+            "model": _GOOGLE_TRANSLATE_MODEL,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": "通读这份字幕全文，输出一份不超过200字的翻译备忘：主要人物及其关系（如兄妹、兄弟、夫妻）、各人称谓与代词性别、专有名词的统一译法。只输出备忘本身。"},
+                {"role": "user", "content": "\n".join(texts)[:12000]},
+            ],
+        }
+        data = _gemini_chat(http, payload)
+        return data["choices"][0]["message"]["content"].strip()[:600]
+    except Exception:
+        return ""
+
+
+def _gemini_translate_batch(http, texts, memo=""):
+    """一批字幕行 → 简中行列表（等长）。缺行时逐条补译，仍缺抛异常。"""
     numbered = "\n".join(f"[{i + 1}] {t}" for i, t in enumerate(texts))
+    sys_prompt = ("你是字幕翻译。把用户给出的字幕逐行译成简体中文，口语自然、人名地名保留常用译法。"
+                  "每行以 [编号] 开头，输出保持同样的 [编号] 标记与行数，一行一条译文，不要解释、不要合并或拆分行。")
+    if memo:
+        sys_prompt += f"翻译备忘（人物关系、称谓、代词性别以此为准）：{memo}"
     payload = {
         "model": _GOOGLE_TRANSLATE_MODEL,
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": "你是字幕翻译。把用户给出的字幕逐行译成简体中文，口语自然、人名地名保留常用译法。每行以 [编号] 开头，输出保持同样的 [编号] 标记与行数，一行一条译文，不要解释、不要合并或拆分行。"},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": numbered},
         ],
     }
@@ -1272,9 +1293,10 @@ def translate_srt_to_zh(http, srt):
             continue
         parsed.append((lines[0], lines[1], " ".join(lines[2:])))
     texts = [p[2] for p in parsed if p]
+    memo = _translate_memo(http, texts)
     translated = []
     for i in range(0, len(texts), _TRANSLATE_BATCH):
-        translated += _gemini_translate_batch(http, texts[i:i + _TRANSLATE_BATCH])
+        translated += _gemini_translate_batch(http, texts[i:i + _TRANSLATE_BATCH], memo)
     it = iter(translated)
     out_blocks = []
     for p, b in zip(parsed, blocks):

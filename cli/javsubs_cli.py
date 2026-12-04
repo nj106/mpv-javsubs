@@ -506,11 +506,19 @@ def _subcat_href_lang(href: str):
 
 def subtitlecat_search(http: Http, query: str, prefer_langs, probe_limit=6):
     """返回 (items, err)。抓搜索结果页 → 并发探测详情页拿中文链接。"""
-    try:
-        html = http.get(f"{SUBCAT_BASE}/index.php?search={urllib.parse.quote(query)}").decode(
-            "utf-8", "replace")
-    except Exception as e:
-        return [], f"SubtitleCat 请求失败: {e}"
+    html = None
+    last_e = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(20)
+        try:
+            html = http.get(f"{SUBCAT_BASE}/index.php?search={urllib.parse.quote(query)}").decode(
+                "utf-8", "replace")
+            break
+        except Exception as e:
+            last_e = e
+    if html is None:
+        return [], f"SubtitleCat 请求失败: {last_e}"
 
     entries, seen = [], set()
     for m in re.finditer(r'href="([^"]*subs/[^"]*)"', html):

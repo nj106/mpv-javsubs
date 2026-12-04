@@ -1168,6 +1168,33 @@ def _av_headers():
     return {"Cookie": _AV_COOKIE} if _AV_COOKIE else None
 
 
+_SOURCE_ZH = {"Xunlei": "迅雷", "SubtitleCat": "字幕猫", "JAV字幕": "JAV字幕",
+              "aiyi1": "aiyi1", "AVSubtitles": "AVSubtitles"}
+
+
+def _version_label(cand, code):
+    """推送用版本标签：如 whisperjav 版 / 「高质量机翻」版 / 日译中。"""
+    if cand.get("translated") or cand.get("lang") == "ja":
+        return "日译中"
+    if cand.get("source") == "AVSubtitles":
+        return "简中版" if cand.get("lang") == "zh-CN" else "繁中版"
+    name = cand.get("name") or ""
+    rest = name
+    if code:
+        i = norm_code(name).find(norm_code(code))
+        if i >= 0:
+            rest = name[i + len(code):] if name[i:i + len(code)].upper() == code.upper() else name
+    rest = rest.strip(" .-_")
+    if not rest:
+        return "中文版"
+    if any("\u4e00" <= c <= "\u9fff" for c in rest):
+        return f"「{re.split(r'[，,、/ ]', rest)[0][:12]}」版"
+    toks = rest.split(".")
+    if len(toks) > 1 and toks[0].lower() in ("en", "zh", "cn", "tw", "chs", "cht"):
+        toks = toks[1:]
+    return ".".join(toks)[:24] + " 版"
+
+
 def avsubtitles_search(http, query):
     try:
         html = http.get(
@@ -1789,6 +1816,12 @@ def process_video(video_path, opt, http):
                     f"score={cand['score'] + bonus}(原{cand['score']}+大小{bonus}) "
                     f"{cand['dur_match']} {han}汉字 {ncues}条 源编码={enc}")
         saved.append((out_path, desc))
+        res.setdefault("saved", []).append({
+            "name": out_name,
+            "source": _SOURCE_ZH.get(cand["source"], cand["source"]),
+            "label": _version_label(cand, code),
+            "cues": ncues,
+        })
 
     if saved:
         res["status"] = "OK"

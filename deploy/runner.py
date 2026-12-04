@@ -138,7 +138,15 @@ def run_once():
     new_fail = [f for f in fails if f not in seen]
     lines = []
     if ok:
-        lines.append(f"新下字幕 {len(ok)} 个：\n" + "\n".join(ok))
+        sub_lines = []
+        for i in items:
+            if i.get("status") != "OK":
+                continue
+            for sv in i.get("saved") or []:
+                sub_lines.append(f"{sv['name']}：{sv['source']} {sv['label']}，{sv['cues']} 条")
+            if not i.get("saved"):
+                sub_lines.append(i["file"])
+        lines.append(f"新下字幕 {len(ok)} 个视频：\n" + "\n".join(sub_lines))
     if new_fail:
         lines.append(f"未找到字幕 {len(new_fail)} 个：\n" + "\n".join(new_fail))
     if lines and not DRY:

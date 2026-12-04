@@ -109,7 +109,7 @@ class JaTranslateTest(unittest.TestCase):
         self.assertEqual(cli.parse_avsub_movie(html),
                          ["/movie83853/sdam-044---2020/subtitles/zh/99"])
 
-    def test_score_translate_penalty(self):
+    def test_score_ja_42(self):
         items = [
             {"name": "SDAM-044 - Japanese", "lang": "ja", "lang_explicit": True,
              "ext": "srt", "duration": None, "translate": True},
@@ -117,9 +117,9 @@ class JaTranslateTest(unittest.TestCase):
              "ext": "srt", "duration": None},
         ]
         scored = cli.score_items(items, "SDAM-044", "SDAM-044", 8342.1)
-        self.assertEqual(scored[0]["lang"], "zh-CN")
-        self.assertEqual(scored[0]["score"], 106)
-        self.assertEqual(scored[1]["score"], 101)
+        self.assertEqual(scored[0]["lang"], "ja")
+        self.assertEqual(scored[0]["score"], 108)
+        self.assertEqual(scored[1]["score"], 106)
 
     def test_translate_srt_keeps_timing(self):
         srt = ("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n\n"
@@ -214,6 +214,39 @@ class AvOrderTest(unittest.TestCase):
             cli.translate_srt_to_zh = orig_tr
         self.assertEqual(res["status"], "OK")
         self.assertEqual(first, _make_srt(30))  # 首份是 AV 译本，不是其他源
+
+
+class AvZhJaTest(unittest.TestCase):
+    def test_av_zh_and_ja_both_saved_en_excluded(self):
+        zh = {"source": "AVSubtitles", "name": "SDAM-044 简体", "lang": "zh-CN",
+              "lang_explicit": True, "ext": "srt", "url": "https://x/zh.srt",
+              "duration": None, "referer": "https://www.avsubtitles.com/"}
+        ja = {"source": "AVSubtitles", "name": "SDAM-044 - Japanese", "lang": "ja",
+              "lang_explicit": True, "ext": "srt", "url": "https://x/ja.srt",
+              "duration": None, "referer": "https://www.avsubtitles.com/",
+              "translate": True}
+        orig_av, orig_key, orig_tr = cli.avsubtitles_search, cli._GOOGLE_API_KEY, cli.translate_srt_to_zh
+        cli.avsubtitles_search = lambda http, q: ([dict(zh), dict(ja)], None)
+        cli._GOOGLE_API_KEY = "test-key"
+        cli.translate_srt_to_zh = lambda http, srt: _make_srt(30).decode("utf-8")
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                video = os.path.join(d, "SDAM-044-U.mp4")
+                open(video, "wb").close()
+                opt = types.SimpleNamespace(
+                    out_dir=None, tag_lang=False, keep=3, overwrite=False,
+                    no_duration=True, source="avsubtitles",
+                    prefer_langs=["zh-CN", "zh-TW"], probe_limit=6,
+                    min_score=90, dry_run=False, tries=3, bom=False, verbose=0)
+                routes = {"https://x/zh.srt": _make_srt(60),
+                          "https://x/ja.srt": _make_srt(40, "これはテストです")}
+                res = cli.process_video(video, opt, FakeHttp(routes))
+                files = sorted(f for f in os.listdir(d) if f.endswith(".srt"))
+        finally:
+            cli.avsubtitles_search, cli._GOOGLE_API_KEY, cli.translate_srt_to_zh = orig_av, orig_key, orig_tr
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(len(files), 2)
+        self.assertIn("（译）", res["detail"])
 
 
 class NormalizeUrlTest(unittest.TestCase):
@@ -760,7 +793,7 @@ class ProcessVideoTest(unittest.TestCase):
             return ({"score": score}, b"x" * nbytes, "utf-8", 1, "")
         kept, dropped = cli._dedupe_by_size(
             [v(1000, 90), v(1200, 80), v(2000, 70), v(2308, 60)])
-        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 2000, 2308])
+        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 2308])  # 2000 与 2308 差 308B ≤1KB 同组
         self.assertEqual(dropped, 1)                # 1200 与 1000 同组，保留原分高的 1000
         kept, _ = cli._dedupe_by_size([v(1000, 90), v(1307, 80)])
         self.assertEqual([len(k[1]) for k in kept], [1000])   # 相差恰 307 → 同组取高分
@@ -775,7 +808,7 @@ class ProcessVideoTest(unittest.TestCase):
         en = _cand("ABC-123 English.srt", "en", True, "https://x/en.srt")
         res, files = self._run([en], {"https://x/en.srt": _make_srt(10)})
         self.assertEqual(res["status"], "FAIL")
-        self.assertIn("非中文候选已剔除", res["detail"])
+        self.assertIn("非中文/日语候选已剔除", res["detail"])
         self.assertEqual(files, {})
 
     def test_non_chinese_content_rejected(self):

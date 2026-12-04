@@ -65,7 +65,7 @@ QUALITY_TAGS = [
 # 打分权重（与 mpv 脚本保持一致）
 W_CODE, W_ZH_CN, W_ZH_TW, W_OTHER = 60, 40, 32, 12
 W_LANG_EXPLICIT, W_DUR_EXACT, W_DUR_NEAR, W_DUR_OK, W_ASS, PEN_DUR_FAR = 6, 70, 45, 15, 3, -25
-W_TRANSLATE_PENALTY = 5  # 日译中候选扣分：原生中文同分时优先
+W_JA = 42  # 日语候选分（译简中后用；2026-12-04 机主定，高于简中 40）
 
 
 def _init_console():
@@ -401,7 +401,7 @@ def _normalize_url(url: str) -> str:
 
 
 class Http:
-    def __init__(self, timeout=20, proxy=None):
+    def __init__(self, timeout=40, proxy=None):
         handlers = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
@@ -422,8 +422,19 @@ class Http:
         if headers:
             for k, v in headers.items():
                 req.add_header(k, v)
-        with self.opener.open(req, timeout=self.timeout) as r:
-            return r.read()
+        last = None
+        for attempt, wait in enumerate((0, 5, 15)):
+            if wait:
+                time.sleep(wait)
+            try:
+                with self.opener.open(req, timeout=self.timeout) as r:
+                    return r.read()
+            except Exception as e:
+                last = e
+                code = getattr(e, "code", None)
+                if code is not None and code not in (429, 500, 502, 503, 504):
+                    raise
+        raise last
 
     def post_json(self, url: str, payload, referer=None, headers=None):
         hdrs = {
@@ -1143,9 +1154,7 @@ def avsubtitles_search(http, query):
         except Exception:
             continue
         detail_paths = [(p_, "zh") for p_ in parse_avsub_movie(movie, "zh")[:4]]
-        for lang_ in ("ja", "en", "ko", "es", "pt", "fr", "de", "it", "ru", "th", "vi", "id", "ms"):
-            detail_paths += [(p_, lang_) for p_ in parse_avsub_movie(movie, lang_)[:3]]
-        detail_paths = detail_paths[:14]
+        detail_paths += [(p_, "ja") for p_ in parse_avsub_movie(movie, "ja")[:4]]
         for detail_path, dlang in detail_paths:
             try:
                 time.sleep(0.5)
@@ -1318,10 +1327,7 @@ def score_items(items, query, code, vdur):
         s = 0
         if want and want in norm_code(it["name"]):
             s += W_CODE
-        if it.get("translate"):
-            s += W_ZH_CN - W_TRANSLATE_PENALTY
-        else:
-            s += {"zh-CN": W_ZH_CN, "zh-TW": W_ZH_TW}.get(it["lang"], W_OTHER)
+        s += {"zh-CN": W_ZH_CN, "zh-TW": W_ZH_TW, "ja": W_JA}.get(it["lang"], W_OTHER)
         if it.get("lang_explicit"):
             s += W_LANG_EXPLICIT
         it["dur_match"] = ""
@@ -1354,7 +1360,7 @@ def size_bonus(nbytes):
     return min(15, max(0, int((nbytes / 1024.0 - 20) / 10)))
 
 
-_DEDUPE_TOLERANCE = 307  # 0.3KB：大小相差在此内视为同一字幕
+_DEDUPE_TOLERANCE = 1024  # 1KB：大小相差在此内视为同一字幕（2026-12-04 机主定）
 
 
 def _dedupe_by_size(valid):
@@ -1610,9 +1616,15 @@ def process_video(video_path, opt, http):
     av_items = [it for it in items if it.get("source") == "AVSubtitles"]
     other_items = [it for it in items if it.get("source") != "AVSubtitles"]
 
-    zh_others = [it for it in other_items if it.get("lang") in ("zh-CN", "zh-TW")]
+    zh_others = []
+    for it in other_items:
+        if it.get("lang") in ("zh-CN", "zh-TW"):
+            zh_others.append(it)
+        elif it.get("lang") == "ja" and _GOOGLE_API_KEY:
+            it["translate"] = True
+            zh_others.append(it)
     if len(zh_others) < len(other_items):
-        errs.append(f"非中文候选已剔除 {len(other_items) - len(zh_others)} 条")
+        errs.append(f"非中文/日语候选已剔除 {len(other_items) - len(zh_others)} 条")
     code = extract_code(query)
     scored_others = score_items(zh_others, query, code, vdur) if zh_others else []
     if av_items:
@@ -1621,12 +1633,10 @@ def process_video(video_path, opt, http):
     av_zh = [it for it in av_items if it.get("lang") in ("zh-CN", "zh-TW")]
     av_zh.sort(key=lambda it: (it["lang"] != "zh-CN",
                                abs(vdur - it["duration"]) if (vdur and it.get("duration")) else 1e9))
-    if av_zh:
-        av_pool = av_zh
-    else:
-        av_pool = [it for it in av_items if it.get("translate") and _GOOGLE_API_KEY]
-        if av_items and not _GOOGLE_API_KEY:
-            errs.append("AVSubtitles 无中文字幕且未配翻译密钥")
+    av_ja = [it for it in av_items if it.get("lang") == "ja" and _GOOGLE_API_KEY]
+    if av_items and not _GOOGLE_API_KEY and any(it.get("lang") == "ja" for it in av_items):
+        errs.append("AVSubtitles 有日文字幕但未配翻译密钥")
+    av_pool = av_zh + av_ja
 
     if not av_pool and not scored_others:
         res["status"] = "FAIL"
@@ -1637,7 +1647,7 @@ def process_video(video_path, opt, http):
         parts = []
         if av_pool:
             parts.append(f"AVSubtitles 直下 {len(av_pool)} 条"
-                         f"（{'中文' if av_zh else '翻译'}）")
+                         f"（中文 {len(av_zh)}、日译中 {len(av_ja)}）")
         if scored_others:
             b = scored_others[0]
             parts.append(f"其他源最佳 {b['source']} {b['name']} score={b['score']}")
@@ -1690,6 +1700,7 @@ def process_video(video_path, opt, http):
     # AVSubtitles：全部尝试下载（不设门槛、不排名截断）
     av_valid = []
     for cand in av_pool:
+        time.sleep(1.5)
         v = try_download(cand)
         if v:
             av_valid.append(v)
@@ -1711,7 +1722,7 @@ def process_video(video_path, opt, http):
     other_ranked = other_ranked[:max(opt.keep, 1)]
 
     # 合并顺序（2026-12-04 机主定）：AV 中文 ＞ AV 译本 ＞ 其他源（按分）；
-    # 顺序决定命名顺位（首份 <视频名>.srt 为播放器默认）。全局按大小去重（≤0.3KB 视为同一份）
+    # 顺序决定命名顺位（首份 <视频名>.srt 为播放器默认）。全局按大小去重（≤1KB 视为同一份）
     merged = av_valid + other_ranked
     chosen, seen_sizes = [], []
     for v in merged:

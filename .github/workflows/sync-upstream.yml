@@ -1,0 +1,109 @@
+name: Sync upstream
+
+# nj106/mpv-javsubs 上游自动同步
+# git merge 上游 main，每天 03:22 UTC（GitHub 低负载时段，02:37/02:52/03:07 三条既有链之后错开）
+# 合并时 .github/workflows 一律保留 fork 自有版本：GITHUB_TOKEN 无 workflows
+# 权限，带入上游 workflows 变更的推送会被拒（2026-12-03 oci-helper 同类故障）。
+# workflows 之外的冲突不自动处理：直接失败，由每日 09:13 失败巡检接手人工合并
+# （保留 fork 的五源/评分/翻译/限流定制）。合并后先跑测试，测试不过不推送。
+# 同步有变化时 dispatch 镜像构建并等它完成（GITHUB_TOKEN 的 push 不触发构建）；
+# 新镜像由 NAS Watchtower 次日 04:25 拉取上线。
+
+on:
+  schedule:
+    - cron: "22 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge upstream main
+        id: merge
+        env:
+          UPSTREAM_URL: https://github.com/Bolov01/mpv-javsubs.git
+          UPSTREAM_BRANCH: main
+        run: |
+          git config user.name "github-actions"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || git remote set-url upstream "$UPSTREAM_URL"
+          git fetch upstream "$UPSTREAM_BRANCH"
+          before=$(git rev-parse HEAD)
+          git merge --no-commit --no-ff "upstream/$UPSTREAM_BRANCH" || true
+          # workflows 之外的冲突不自动处理，直接失败等人看
+          if git diff --name-only --diff-filter=U | grep -qv '^\.github/workflows/'; then
+            echo "::error::同步合并在 workflows 之外有冲突，需人工处理"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          # .github/workflows 还原为 fork 版本（上游新增的删掉、改动的还原）
+          { git diff --cached --name-only -- .github/workflows/; git diff --name-only --diff-filter=U -- .github/workflows/; } | sort -u | while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if git cat-file -e "$before:$f" 2>/dev/null; then
+              git checkout "$before" -- "$f"
+            else
+              git rm -f --ignore-unmatch -- "$f"
+            fi
+          done
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            if git diff --cached --quiet "$before"; then
+              git merge --abort
+            else
+              git commit --no-edit
+            fi
+          fi
+          if ! git diff --quiet "$before" HEAD -- .github/workflows/; then
+            echo "::error::合并后 workflows 仍与 fork 版本不一致，拒绝推送"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$before" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Test merged code
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          python3 -m py_compile cli/javsubs_cli.py deploy/runner.py
+          pip install -q pytest lupa
+          python3 -m pytest tests/test_parse.py tests/test_sources.py tests/test_state.py -q
+      - name: Push merged main
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin HEAD:main
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch image build and wait for it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run build-javsubs.yml --repo "${{ github.repository }}" --ref main
+          run_id=""
+          for i in $(seq 1 12); do
+            sleep 10
+            run_id=$(gh run list --repo "${{ github.repository }}" --workflow=build-javsubs.yml --limit 5 \
+              --json databaseId,headSha,event \
+              --jq "[.[] | select(.headSha == \"${{ needs.sync.outputs.sha }}\" and .event == \"workflow_dispatch\")][0].databaseId // empty")
+            [ -n "$run_id" ] && break
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::构建已 dispatch 但找不到对应运行记录"
+            exit 1
+          fi
+          gh run watch "$run_id" --repo "${{ github.repository }}" --exit-status

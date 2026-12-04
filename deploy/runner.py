@@ -15,7 +15,8 @@ DRY = os.environ.get("DRY_RUN", "0") == "1"
 PROXY = os.environ.get("JAVSUBS_PROXY", os.environ.get("HTTPS_PROXY", ""))
 REF = os.environ.get("SRC_REF", "main")
 CLI_URL = f"https://raw.githubusercontent.com/nj106/mpv-javsubs/{REF}/cli/javsubs_cli.py"
-CLI = "/tmp/javsubs_cli.py"
+CLI = os.environ.get("JAVSUBS_CLI", "/app/javsubs_cli.py")  # GHCR 镜像内烘焙路径
+CLI_TMP = "/tmp/javsubs_cli.py"
 MIN_SIZE_MB = int(os.environ.get("MIN_SIZE_MB", "1024"))
 STABLE_MIN = int(os.environ.get("STABLE_MIN", "10"))
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".mov", ".ts", ".m2ts",
@@ -33,17 +34,22 @@ def log(*a):
 
 
 def fetch_cli():
+    global CLI
+    if os.path.exists(CLI):
+        log("使用镜像内 javsubs_cli.py", os.path.getsize(CLI), "bytes")
+        return True
     for i in range(5):
         try:
             data = urllib.request.urlopen(CLI_URL + "?t=%d" % time.time(), timeout=60).read()
-            with open(CLI, "wb") as f:
+            with open(CLI_TMP, "wb") as f:
                 f.write(data)
+            CLI = CLI_TMP
             log("已获取 javsubs_cli.py", len(data), "bytes")
             return True
         except Exception as e:
             log("获取 javsubs_cli.py 失败", e)
             time.sleep(30)
-    return os.path.exists(CLI)
+    return os.path.exists(CLI_TMP)
 
 
 def pushover(title, msg):

@@ -1,6 +1,6 @@
 services:
   javsubs:
-    image: python:3.12-alpine
+    image: ghcr.io/nj106/mpv-javsubs:latest
     container_name: javsubs
     network_mode: bridge
     restart: unless-stopped
@@ -18,7 +18,6 @@ services:
       - JOBS=2
       - MIN_SCORE=90
       - DRY_RUN=${DRY_RUN:-0}
-      - SRC_REF=main
       - JAVZIMU_SOLVER_URL=${JAVZIMU_SOLVER_URL:-http://10.10.10.50:5077}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
       - AV_COOKIE=${AV_COOKIE}
@@ -28,11 +27,6 @@ services:
     volumes:
       - ${QB_DOWNLOAD_PATH}:/data
       - javsubs_state:/state
-    command:
-      - python3
-      - -u
-      - -c
-      - "import time,urllib.request as u;open('/tmp/runner.py','wb').write(u.urlopen('https://raw.githubusercontent.com/nj106/mpv-javsubs/main/deploy/runner.py?t=%d'%time.time(),timeout=60).read());exec(open('/tmp/runner.py').read())"
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
     logging:

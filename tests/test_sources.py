@@ -794,7 +794,7 @@ class ProcessVideoTest(unittest.TestCase):
         kept, dropped = cli._dedupe_by_size(
             [v(1000, 90), v(1200, 80), v(2000, 70), v(2308, 60)])
         self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 2308])  # 2000 与 2308 差 308B ≤1KB 同组
-        self.assertEqual(dropped, 1)                # 1200 与 1000 同组，保留原分高的 1000
+        self.assertEqual(dropped, 2)                # 1200 与 1000、2000 与 2308 均 ≤1KB 同组
         kept, _ = cli._dedupe_by_size([v(1000, 90), v(1307, 80)])
         self.assertEqual([len(k[1]) for k in kept], [1000])   # 相差恰 307 → 同组取高分
         kept, _ = cli._dedupe_by_size([v(1000, 90), v(1308, 80)])

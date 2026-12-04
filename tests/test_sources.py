@@ -795,12 +795,12 @@ class ProcessVideoTest(unittest.TestCase):
             [v(1000, 90), v(1200, 80), v(2000, 70), v(2308, 60)])
         self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 2308])  # 2000 与 2308 差 308B ≤1KB 同组
         self.assertEqual(dropped, 2)                # 1200 与 1000、2000 与 2308 均 ≤1KB 同组
-        kept, _ = cli._dedupe_by_size([v(1000, 90), v(1307, 80)])
-        self.assertEqual([len(k[1]) for k in kept], [1000])   # 相差恰 307 → 同组取高分
-        kept, _ = cli._dedupe_by_size([v(1000, 90), v(1308, 80)])
-        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 1308])  # 相差 308 → 都留
-        kept, _ = cli._dedupe_by_size([v(1000, 90), v(1250, 80), v(1500, 70)])
-        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 1500])  # 两两≤307 才同组，不链式合并
+        kept, _ = cli._dedupe_by_size([v(1000, 90), v(2024, 80)])
+        self.assertEqual([len(k[1]) for k in kept], [1000])   # 相差恰 1024 → 同组取高分
+        kept, _ = cli._dedupe_by_size([v(1000, 90), v(2025, 80)])
+        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 2025])  # 相差 1025 → 都留
+        kept, _ = cli._dedupe_by_size([v(1000, 90), v(1800, 80), v(2600, 70)])
+        self.assertEqual(sorted(len(k[1]) for k in kept), [1000, 2600])  # 两两≤1024 才同组，不链式合并
         kept, _ = cli._dedupe_by_size([v(1000, 80), v(1000, 90)])
         self.assertEqual(kept[0][0]["score"], 90)   # 同大小取原分最高
 

@@ -1138,10 +1138,15 @@ def parse_avsub_detail(html):
     }
 
 
+def _av_headers():
+    return {"Cookie": _AV_COOKIE} if _AV_COOKIE else None
+
+
 def avsubtitles_search(http, query):
     try:
         html = http.get(
-            f"{AVSUB_BASE}/search_results.php?search={urllib.parse.quote(query)}"
+            f"{AVSUB_BASE}/search_results.php?search={urllib.parse.quote(query)}",
+            headers=_av_headers()
         ).decode("utf-8", "replace")
     except Exception as e:
         return [], f"AVSubtitles 请求失败: {e}"
@@ -1150,7 +1155,8 @@ def avsubtitles_search(http, query):
         try:
             time.sleep(0.5)
             movie = http.get(AVSUB_BASE + movie_path,
-                             referer=AVSUB_BASE + "/").decode("utf-8", "replace")
+                             referer=AVSUB_BASE + "/",
+                             headers=_av_headers()).decode("utf-8", "replace")
         except Exception:
             continue
         detail_paths = [(p_, "zh") for p_ in parse_avsub_movie(movie, "zh")[:4]]
@@ -1159,8 +1165,8 @@ def avsubtitles_search(http, query):
             try:
                 time.sleep(0.5)
                 detail_url = AVSUB_BASE + detail_path
-                page = http.get(detail_url, referer=AVSUB_BASE + movie_path).decode(
-                    "utf-8", "replace")
+                page = http.get(detail_url, referer=AVSUB_BASE + movie_path,
+                                headers=_av_headers()).decode("utf-8", "replace")
             except Exception:
                 continue
             d = parse_avsub_detail(page)
@@ -1219,6 +1225,7 @@ _GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
 _GOOGLE_API_BASE = os.environ.get(
     "GOOGLE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 _GOOGLE_TRANSLATE_MODEL = os.environ.get("GOOGLE_TRANSLATE_MODEL", "gemini-3.5-flash-lite")
+_AV_COOKIE = os.environ.get("AV_COOKIE", "").strip()  # 登录 cookie，绕未注册下载限流
 _TRANSLATE_BATCH = 40
 
 
@@ -1664,9 +1671,10 @@ def process_video(video_path, opt, http):
 
     def try_download(cand):
         try:
+            av_h = _av_headers() if cand.get("source") == "AVSubtitles" else None
             if cand.get("pre_url"):
-                http.get(cand["pre_url"], referer=cand.get("pre_referer"))
-            raw = http.get(cand["url"], referer=cand.get("referer"))
+                http.get(cand["pre_url"], referer=cand.get("pre_referer"), headers=av_h)
+            raw = http.get(cand["url"], referer=cand.get("referer"), headers=av_h)
         except Exception as e:
             tried.append(f"{cand['source']} 下载失败: {e}")
             return None

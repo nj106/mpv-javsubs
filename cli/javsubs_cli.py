@@ -1663,6 +1663,9 @@ def process_video(video_path, opt, http):
         if not raw:
             tried.append(f"{cand['source']} 内容为空")
             return None
+        if b"download limit" in raw[:200].lower():
+            tried.append(f"{cand['source']} 下载限流（临时），本轮跳过")
+            return None
         raw, ext = maybe_unzip(raw, cand["ext"])
         srt, enc = to_srt(raw, ext)
         srt, ncues = normalize_srt(srt)

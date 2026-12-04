@@ -559,35 +559,44 @@ def subtitlecat_search(http: Http, query: str, prefer_langs, probe_limit=6):
     want = norm_code(extract_code(query) or query)
     entries.sort(key=lambda e: (want not in norm_code(e["title"]), -e["langs"]))
 
-    items = []
-    for e in entries[:probe_limit]:
-        detail = None
-        for _attempt in range(2):
-            try:
-                detail = http.get(f"{SUBCAT_BASE}/{e['path']}").decode("utf-8", "replace")
-                break
-            except Exception:
-                time.sleep(3)
-        if detail is None:
-            continue
-        found = {}
-        for m in re.finditer(r'href="(/subs/[^"]+\.(?:srt|ass|ssa))"', detail):
-            href = m.group(1)
-            lang = _subcat_href_lang(href) or "und"
-            found.setdefault(lang, href)
-        pick = next((l for l in prefer_langs if l in found), None)
-        if not pick:
-            continue
-        items.append({
-            "source": "SubtitleCat",
-            "name": e["title"],
-            "lang": pick,
-            "lang_explicit": True,
-            "ext": found[pick].rsplit(".", 1)[-1].lower(),
-            "url": SUBCAT_BASE + found[pick],
-            "duration": None,
-            "referer": SUBCAT_BASE,
-        })
+    def _probe():
+        got = []
+        for e in entries[:probe_limit]:
+            detail = None
+            for _attempt in range(2):
+                try:
+                    detail = http.get(f"{SUBCAT_BASE}/{e['path']}").decode("utf-8", "replace")
+                    break
+                except Exception:
+                    time.sleep(5)
+            if detail is None:
+                continue
+            found = {}
+            for m in re.finditer(r'href="(/subs/[^"]+\.(?:srt|ass|ssa))"', detail):
+                href = m.group(1)
+                lang = _subcat_href_lang(href) or "und"
+                found.setdefault(lang, href)
+            pick = next((l for l in prefer_langs if l in found), None)
+            if not pick:
+                continue
+            got.append({
+                "source": "SubtitleCat",
+                "name": e["title"],
+                "lang": pick,
+                "lang_explicit": True,
+                "ext": found[pick].rsplit(".", 1)[-1].lower(),
+                "url": SUBCAT_BASE + found[pick],
+                "duration": None,
+                "referer": SUBCAT_BASE,
+            })
+        return got
+
+    items = _probe()
+    if not items:
+        time.sleep(15)
+        items = _probe()
+    if not items:
+        return [], "SubtitleCat 详情页探测均未拿到中文链接（疑似限流）"
     return items, None
 
 

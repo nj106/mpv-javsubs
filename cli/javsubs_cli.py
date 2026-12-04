@@ -524,9 +524,14 @@ def subtitlecat_search(http: Http, query: str, prefer_langs, probe_limit=6):
 
     items = []
     for e in entries[:probe_limit]:
-        try:
-            detail = http.get(f"{SUBCAT_BASE}/{e['path']}").decode("utf-8", "replace")
-        except Exception:
+        detail = None
+        for _attempt in range(2):
+            try:
+                detail = http.get(f"{SUBCAT_BASE}/{e['path']}").decode("utf-8", "replace")
+                break
+            except Exception:
+                time.sleep(3)
+        if detail is None:
             continue
         found = {}
         for m in re.finditer(r'href="(/subs/[^"]+\.(?:srt|ass|ssa))"', detail):

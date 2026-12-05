@@ -3,7 +3,7 @@ services:
     image: ghcr.io/nj106/mpv-javsubs:latest
     container_name: javsubs
     network_mode: bridge
-    mem_limit: 2048m
+    mem_limit: 4096m
     restart: unless-stopped
     environment:
       - TZ=${TZ:-Asia/Shanghai}

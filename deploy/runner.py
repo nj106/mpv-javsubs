@@ -129,12 +129,18 @@ def run_once():
     if DRY:
         cmd.append("--dry-run")
     log("开始扫描", SCAN_DIR, "dry-run" if DRY else "")
+    try:
+        os.remove(report)  # 先删旧报告，防止 cli 异常退出时误读上一轮结果
+    except OSError:
+        pass
     subprocess.run(cmd)
     try:
         with open(report, encoding="utf-8") as f:
             rep = json.load(f)
     except Exception as e:
-        log("读取报告失败", e)
+        log("读取报告失败（cli 可能异常退出，如被 OOM 杀）", e)
+        if not DRY:
+            pushover("字幕扫描异常", "本轮扫描未生成报告，javsubs-cli 可能异常退出（如内存不足被杀），已下载的字幕通知可能遗漏，请检查容器日志。")
         return
     items = rep.get("items", [])
     ok = [i["file"] for i in items if i.get("status") == "OK"]

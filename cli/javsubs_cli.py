@@ -778,7 +778,8 @@ def _solver_get(url, timeout=20):
     """求解器请求 → (status, body_text)。局域网 http 直连；公网 https
     （求解器迁 OCI 后经 Caddy 密钥路径）须走代理，NAS 直连外网不通。"""
     if url.startswith("https://"):
-        _px = os.environ.get("PROXY_URL", "")
+        _px = (os.environ.get("JAVSUBS_PROXY") or os.environ.get("HTTPS_PROXY")
+               or os.environ.get("HTTP_PROXY") or "")
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": _px, "https": _px} if _px else {}))
     else:

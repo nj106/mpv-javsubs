@@ -775,8 +775,14 @@ _JAVZIMU_BROWSER_COOLDOWN_S = 3600  # 浏览器搜索仍被门后的冷却（实
 
 
 def _solver_get(url, timeout=20):
-    """求解器在局域网，直连不走代理 → (status, body_text)。"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    """求解器请求 → (status, body_text)。局域网 http 直连；公网 https
+    （求解器迁 OCI 后经 Caddy 密钥路径）须走代理，NAS 直连外网不通。"""
+    if url.startswith("https://"):
+        _px = os.environ.get("PROXY_URL", "")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": _px, "https": _px} if _px else {}))
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(url, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")

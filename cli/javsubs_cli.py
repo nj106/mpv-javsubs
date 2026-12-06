@@ -784,8 +784,13 @@ def _solver_get(url, timeout=20):
             urllib.request.ProxyHandler({"http": _px, "https": _px} if _px else {}))
     else:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # 公网路径经 Cloudflare，默认 Python UA 会被 403（Error 1010 类），带浏览器 UA
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/126.0.0.0 Safari/537.36"})
     try:
-        with opener.open(url, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")

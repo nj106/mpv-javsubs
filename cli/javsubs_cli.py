@@ -1452,6 +1452,28 @@ def size_bonus(nbytes):
 _DEDUPE_TOLERANCE = 1024  # 1KB：大小相差在此内视为同一字幕（2026-12-04 机主定）
 
 
+def _han_count(srt: str) -> int:
+    return sum(1 for c in srt if "\u4e00" <= c <= "\u9fff")
+
+
+def demote_sparse(chosen, ratio: float = 0.6):
+    """汉字量低于最高者 ratio 的条目降到其余之后（组内顺序不变）。
+
+    chosen 元素为 (cand, data, enc, ncues, srt)。无可比基准（空/全零）时原样返回。
+    """
+    if len(chosen) < 2:
+        return chosen
+    hans = [_han_count(v[4]) for v in chosen]
+    hmax = max(hans) if hans else 0
+    if hmax <= 0:
+        return chosen
+    dense = [v for v, h in zip(chosen, hans) if h >= ratio * hmax]
+    sparse = [v for v, h in zip(chosen, hans) if h < ratio * hmax]
+    if not dense or not sparse:
+        return chosen
+    return dense + sparse
+
+
 def _dedupe_by_size(valid):
     """按大小聚类去重：组内大小两两相差 ≤0.3KB 视为同一字幕，只保留原分最高的一份
     （同分取较大者）。valid 为 [(cand, data, enc, ncues, srt)]。
@@ -1820,6 +1842,11 @@ def process_video(video_path, opt, http):
             continue
         seen_sizes.append(len(v[1]))
         chosen.append(v)
+
+    # 稀疏降顺位（2026-12-06 机主定）：汉字量低于最高者 60% 的字幕视为对白覆盖
+    # 明显不全（AV 中文残缺/机翻版常见），整体降到非稀疏之后，两组内部保持原
+    # 顺序；默认位（首份）因此给覆盖完整的版本。只改命名顺位，不改下载与筛选。
+    chosen = demote_sparse(chosen)
 
     saved = []
     out_dir = opt.out_dir or os.path.dirname(video_path)

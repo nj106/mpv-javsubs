@@ -341,7 +341,10 @@ def _mkv_duration(f):
     注意：SeekHead 里也存在同样的 15 49 A9 66 字节序列（作为索引目标），
     所以不能只取第一个命中，要逐个尝试直到解析成功。
     """
-    data = f.read()
+    # Info 元素位于 Segment 开头（SeekHead 之后），只读文件头 64MB；
+    # 整文件 read() 会把数 GB 的视频读进内存，曾多次把宿主机逼进 swap 并触发 OOM。
+    f.seek(0)
+    data = f.read(64 * 1024 * 1024)
     start = 0
     while True:
         i = data.find(b"\x15\x49\xa9\x66", start)

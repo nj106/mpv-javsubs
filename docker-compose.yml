@@ -3,7 +3,7 @@ services:
     image: ghcr.io/nj106/mpv-javsubs:latest
     container_name: javsubs
     network_mode: bridge
-    mem_limit: 1024m
+    mem_limit: 2048m
     restart: unless-stopped
     environment:
       - TZ=${TZ:-Asia/Shanghai}
@@ -16,7 +16,7 @@ services:
       - INTERVAL=${INTERVAL:-3600}
       - SOURCES=xunlei,subtitlecat,javzimu,aiyi1,avsubtitles
       - PREFER_LANGS=zh-CN,zh-TW
-      - JOBS=2
+      - JOBS=1
       - MIN_SCORE=90
       - DRY_RUN=${DRY_RUN:-0}
       - JAVZIMU_SOLVER_URL=${JAVZIMU_SOLVER_URL:-http://10.10.10.50:5077}

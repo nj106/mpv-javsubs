@@ -161,6 +161,12 @@ def run_once():
         lines.append(f"新下字幕 {len(ok)} 个视频：\n" + "\n".join(sub_lines))
     if new_fail:
         lines.append(f"未找到字幕 {len(new_fail)} 个：\n" + "\n".join(new_fail))
+        av_fail = [i["file"] for i in items
+                   if i.get("status") == "FAIL" and i["file"] in new_fail
+                   and "重登录" in (i.get("detail") or "")]
+        if av_fail:
+            lines.append("AVSubtitles 自动重登录失败，请检查 Stack 216 的 avsubtitles_USER/avsubtitles_PASS：\n"
+                         + "\n".join(av_fail))
     if lines and not DRY:
         pushover("字幕下载", "\n\n".join(lines))
     if not DRY:

@@ -1381,8 +1381,8 @@ _GOOGLE_API_BASE = os.environ.get(
     "GOOGLE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 _GOOGLE_TRANSLATE_MODEL = os.environ.get("GOOGLE_TRANSLATE_MODEL", "gemini-3.5-flash-lite")
 _AV_COOKIE = os.environ.get("AV_COOKIE", "").strip()  # 登录 cookie，绕未注册下载限流
-_AV_USER = os.environ.get("AV_USER", "").strip()  # AVSubtitles 账号（自动重登录用）
-_AV_PASS = os.environ.get("AV_PASS", "")  # AVSubtitles 密码（自动重登录用）
+_AV_USER = os.environ.get("avsubtitles_USER", "").strip()  # AVSubtitles 账号（自动重登录用）
+_AV_PASS = os.environ.get("avsubtitles_PASS", "")  # AVSubtitles 密码（自动重登录用）
 _AV_COOKIE_FILE = os.path.join(os.environ.get("STATE_DIR", "/state"), "av_cookie.txt")
 _AV_LOGIN_STATE_FILE = os.path.join(os.environ.get("STATE_DIR", "/state"), "av_login.json")
 _AV_LOGIN_MIN_INTERVAL = 3600  # 自动重登录节流：每小时最多一次

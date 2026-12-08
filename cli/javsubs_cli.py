@@ -405,7 +405,8 @@ def _normalize_url(url: str) -> str:
 
 class Http:
     def __init__(self, timeout=40, proxy=None):
-        handlers = [urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())]
+        self.jar = http.cookiejar.CookieJar()
+        handlers = [urllib.request.HTTPCookieProcessor(self.jar)]
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         if not os.environ.get("HTTP_PROXY") and not os.environ.get("HTTPS_PROXY") \
@@ -1196,8 +1197,77 @@ def parse_avsub_detail(html):
     }
 
 
+def _av_cookie_value():
+    """当前 AV cookie：优先 /state 里自动重登录存下的，其次环境变量 AV_COOKIE。"""
+    try:
+        with open(_AV_COOKIE_FILE, encoding="utf-8") as f:
+            v = f.read().strip()
+        if v:
+            return v
+    except OSError:
+        pass
+    return _AV_COOKIE
+
+
 def _av_headers():
-    return {"Cookie": _AV_COOKIE} if _AV_COOKIE else None
+    v = _av_cookie_value()
+    return {"Cookie": v} if v else None
+
+
+def _av_relogin(http):
+    """AV 会话失效时用 AV_USER/AV_PASS 自动重登录（带 remember_me），
+    新 cookie 存入 /state/av_cookie.txt。节流：每小时最多尝试一次。
+    只记录成败，不记录任何 cookie/密码值。"""
+    if not _AV_USER or not _AV_PASS:
+        return False
+    now = time.time()
+    try:
+        with open(_AV_LOGIN_STATE_FILE, encoding="utf-8") as f:
+            last = float(json.load(f).get("last_attempt", 0))
+    except Exception:
+        last = 0
+    if now - last < _AV_LOGIN_MIN_INTERVAL:
+        return False
+    try:
+        os.makedirs(os.path.dirname(_AV_LOGIN_STATE_FILE), exist_ok=True)
+        with open(_AV_LOGIN_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"last_attempt": now}, f)
+    except OSError:
+        pass
+    try:
+        http.get(AVSUB_BASE + "/login.php")  # 初始 PHPSESSID 进 cookie jar
+        data = urllib.parse.urlencode({
+            "inputLogin": _AV_USER,
+            "inputPassword": _AV_PASS,
+            "redirect": "",
+            "remember_me": "remember_me",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            AVSUB_BASE + "/login_do.php", data=data, method="POST",
+            headers={"User-Agent": UA,
+                     "Content-Type": "application/x-www-form-urlencoded",
+                     "Referer": AVSUB_BASE + "/login.php"})
+        with http.opener.open(req, timeout=http.timeout) as r:
+            r.read()
+        pairs = [f"{c.name}={c.value}" for c in http.jar
+                 if c.domain.endswith("avsubtitles.com")]
+        if not pairs:
+            log("AVSubtitles 自动重登录失败：登录响应未下发 cookie")
+            return False
+        candidate = "; ".join(pairs)
+        html = http.get(AVSUB_BASE + "/", headers={"Cookie": candidate})
+        t = html.decode("utf-8", "replace") if isinstance(html, bytes) else str(html)
+        if "logout" not in t.lower():
+            log("AVSubtitles 自动重登录失败：新 cookie 未通过登录校验")
+            return False
+        os.makedirs(os.path.dirname(_AV_COOKIE_FILE), exist_ok=True)
+        with open(_AV_COOKIE_FILE, "w", encoding="utf-8") as f:
+            f.write(candidate)
+        log("AVSubtitles 已自动重登录，新会话已保存")
+        return True
+    except Exception as e:
+        log(f"AVSubtitles 自动重登录失败：{type(e).__name__}")
+        return False
 
 
 _SOURCE_ZH = {"Xunlei": "迅雷", "SubtitleCat": "字幕猫", "JAV字幕": "JAV字幕",
@@ -1311,6 +1381,11 @@ _GOOGLE_API_BASE = os.environ.get(
     "GOOGLE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 _GOOGLE_TRANSLATE_MODEL = os.environ.get("GOOGLE_TRANSLATE_MODEL", "gemini-3.5-flash-lite")
 _AV_COOKIE = os.environ.get("AV_COOKIE", "").strip()  # 登录 cookie，绕未注册下载限流
+_AV_USER = os.environ.get("AV_USER", "").strip()  # AVSubtitles 账号（自动重登录用）
+_AV_PASS = os.environ.get("AV_PASS", "")  # AVSubtitles 密码（自动重登录用）
+_AV_COOKIE_FILE = os.path.join(os.environ.get("STATE_DIR", "/state"), "av_cookie.txt")
+_AV_LOGIN_STATE_FILE = os.path.join(os.environ.get("STATE_DIR", "/state"), "av_login.json")
+_AV_LOGIN_MIN_INTERVAL = 3600  # 自动重登录节流：每小时最多一次
 _TRANSLATE_BATCH = 40
 
 
@@ -1776,12 +1851,15 @@ def process_video(video_path, opt, http):
 
     tried = []
 
+    def _fetch_raw(cand):
+        av_h = _av_headers() if cand.get("source") == "AVSubtitles" else None
+        if cand.get("pre_url"):
+            http.get(cand["pre_url"], referer=cand.get("pre_referer"), headers=av_h)
+        return http.get(cand["url"], referer=cand.get("referer"), headers=av_h)
+
     def try_download(cand):
         try:
-            av_h = _av_headers() if cand.get("source") == "AVSubtitles" else None
-            if cand.get("pre_url"):
-                http.get(cand["pre_url"], referer=cand.get("pre_referer"), headers=av_h)
-            raw = http.get(cand["url"], referer=cand.get("referer"), headers=av_h)
+            raw = _fetch_raw(cand)
         except Exception as e:
             tried.append(f"{cand['source']} 下载失败: {e}")
             return None
@@ -1789,8 +1867,22 @@ def process_video(video_path, opt, http):
             tried.append(f"{cand['source']} 内容为空")
             return None
         if b"download limit" in raw[:200].lower():
-            tried.append(f"{cand['source']} 下载限流（临时），本轮跳过")
-            return None
+            # AV 会话失效（被当未注册限流）：自动重登录后重试一次
+            if cand.get("source") == "AVSubtitles" and _av_relogin(http):
+                try:
+                    raw = _fetch_raw(cand)
+                except Exception as e:
+                    tried.append(f"{cand['source']} 重登录后下载失败: {e}")
+                    return None
+                if not raw or b"download limit" in raw[:200].lower():
+                    tried.append(f"{cand['source']} 重登录后仍限流，本轮跳过")
+                    return None
+            else:
+                if cand.get("source") == "AVSubtitles" and _AV_USER:
+                    tried.append(f"{cand['source']} 下载限流且自动重登录未成功，本轮跳过")
+                else:
+                    tried.append(f"{cand['source']} 下载限流（临时），本轮跳过")
+                return None
         raw, ext = maybe_unzip(raw, cand["ext"])
         srt, enc = to_srt(raw, ext)
         srt, ncues = normalize_srt(srt)

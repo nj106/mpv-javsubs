@@ -1760,6 +1760,13 @@ def process_video(video_path, opt, http):
     stem = os.path.splitext(name)[0]
     res = {"file": name, "query": "", "status": "", "detail": "", "out": ""}
 
+    # 机主 2026-12-09 定：清单在每轮开头拍下，处理前与写字幕前各复查视频仍在，
+    # 防止中途被剪走的视频重下字幕、留下孤儿 .srt
+    if not os.path.exists(video_path):
+        res["status"] = "SKIP"
+        res["detail"] = "视频已移走，跳过"
+        return res
+
     query = clean_title(name)
     res["query"] = query
     if not query:
@@ -1951,6 +1958,11 @@ def process_video(video_path, opt, http):
     # 明显不全（AV 中文残缺/机翻版常见），整体降到非稀疏之后，两组内部保持原
     # 顺序；默认位（首份）因此给覆盖完整的版本。只改命名顺位，不改下载与筛选。
     chosen = demote_sparse(chosen)
+
+    if not os.path.exists(video_path):
+        res["status"] = "SKIP"
+        res["detail"] = "视频已移走，不写字幕"
+        return res
 
     saved = []
     out_dir = opt.out_dir or os.path.dirname(video_path)

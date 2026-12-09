@@ -20,6 +20,7 @@ services:
       - MIN_SCORE=90
       - DRY_RUN=${DRY_RUN:-0}
       - JAVZIMU_SOLVER_URL=${JAVZIMU_SOLVER_URL:-http://10.10.10.50:5077}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
       - AV_COOKIE=${AV_COOKIE}
       - avsubtitles_USER=${avsubtitles_USER:-}

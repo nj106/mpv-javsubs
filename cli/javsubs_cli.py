@@ -440,7 +440,7 @@ class Http:
                     raise
         raise last
 
-    def post_json(self, url: str, payload, referer=None, headers=None):
+    def post_json(self, url: str, payload, referer=None, headers=None, timeout=None):
         hdrs = {
             "User-Agent": UA,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
@@ -458,7 +458,7 @@ class Http:
         if referer:
             req.add_header("Referer", referer)
             req.add_header("Origin", referer.rstrip("/"))
-        with self.opener.open(req, timeout=self.timeout) as r:
+        with self.opener.open(req, timeout=timeout or self.timeout) as r:
             return r.read()
 
 
@@ -1374,8 +1374,13 @@ def maybe_unzip(raw: bytes, default_ext: str):
 
 
 # ----------------------------------------------------------------------------
-# 日译中：Google 免费档 Gemini（OpenAI 兼容端点），与 mdcng 同项目共用额度
+# 日译中：主 OpenRouter 免费模型，备 Google 免费档 Gemini（均为 OpenAI 兼容端点）
+# 机主 2026-12-09 定：主翻译用 OpenRouter 免费模型，备用继续用 Google 免费 API
 # ----------------------------------------------------------------------------
+_OR_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+_OR_API_BASE = os.environ.get("OPENROUTER_API_BASE", "https://openrouter.ai/api/v1").rstrip("/")
+_OR_MODEL = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+_LLM_TIMEOUT = int(os.environ.get("TRANSLATE_TIMEOUT", "120"))
 _GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
 _GOOGLE_API_BASE = os.environ.get(
     "GOOGLE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
@@ -1387,40 +1392,52 @@ _AV_COOKIE_FILE = os.path.join(os.environ.get("STATE_DIR", "/state"), "av_cookie
 _AV_LOGIN_STATE_FILE = os.path.join(os.environ.get("STATE_DIR", "/state"), "av_login.json")
 _AV_LOGIN_MIN_INTERVAL = 3600  # 自动重登录节流：每小时最多一次
 _TRANSLATE_BATCH = 40
+_TRANSLATE_ON = bool(_OR_API_KEY or _GOOGLE_API_KEY)
 
 
-def _gemini_chat(http, payload):
-    """调 Gemini chat 接口：429/5xx 退避重试（20s、60s），共 3 次。"""
+def _llm_providers():
+    """按优先级返回可用的翻译端点：OpenRouter 免费模型在前，Google Gemini 免费档在后。"""
+    out = []
+    if _OR_API_KEY:
+        out.append(("OpenRouter", _OR_API_BASE, _OR_API_KEY, _OR_MODEL, (0, 10)))
+    if _GOOGLE_API_KEY:
+        out.append(("Gemini", _GOOGLE_API_BASE, _GOOGLE_API_KEY, _GOOGLE_TRANSLATE_MODEL, (0, 20, 60)))
+    return out
+
+
+def _llm_chat(http, messages, temperature=0.2):
+    """依次尝试各端点，429/5xx/空回复退避重试，用尽后换下一个端点。返回回复文本。"""
     last = None
-    for attempt, wait in enumerate((0, 20, 60)):
-        if wait:
-            time.sleep(wait)
-        try:
-            raw = http.post_json(
-                f"{_GOOGLE_API_BASE}/chat/completions", payload,
-                headers={"Authorization": f"Bearer {_GOOGLE_API_KEY}"})
-            return json.loads(raw.decode("utf-8", "replace"))
-        except Exception as e:
-            last = e
-            code = getattr(e, "code", None)
-            if code is not None and code not in (429, 500, 502, 503, 504):
-                raise
-    raise last
+    for name, base, key, model, waits in _llm_providers():
+        for wait in waits:
+            if wait:
+                time.sleep(wait)
+            try:
+                raw = http.post_json(
+                    f"{base}/chat/completions",
+                    {"model": model, "temperature": temperature, "messages": messages},
+                    headers={"Authorization": f"Bearer {key}"}, timeout=_LLM_TIMEOUT)
+                data = json.loads(raw.decode("utf-8", "replace"))
+                content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                if content.strip():
+                    return content
+                last = ValueError(f"{name} 空回复")
+            except Exception as e:
+                last = e
+                code = getattr(e, "code", None)
+                if code is not None and code not in (429, 500, 502, 503, 504):
+                    break  # 换下一个端点
+    raise last or ValueError("未配置翻译端点")
 
 
 def _translate_memo(http, texts):
     """通读全文生成翻译备忘（人物关系/称谓/专名译法），失败返回空串。"""
     try:
-        payload = {
-            "model": _GOOGLE_TRANSLATE_MODEL,
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": "通读这份字幕全文，输出一份不超过200字的翻译备忘：主要人物及其关系（如兄妹、兄弟、夫妻）、各人称谓与代词性别、专有名词的统一译法。只输出备忘本身。"},
-                {"role": "user", "content": "\n".join(texts)[:12000]},
-            ],
-        }
-        data = _gemini_chat(http, payload)
-        return data["choices"][0]["message"]["content"].strip()[:600]
+        content = _llm_chat(http, [
+            {"role": "system", "content": "通读这份字幕全文，输出一份不超过200字的翻译备忘：主要人物及其关系（如兄妹、兄弟、夫妻）、各人称谓与代词性别、专有名词的统一译法。只输出备忘本身。"},
+            {"role": "user", "content": "\n".join(texts)[:12000]},
+        ])
+        return content.strip()[:600]
     except Exception:
         return ""
 
@@ -1432,16 +1449,10 @@ def _gemini_translate_batch(http, texts, memo=""):
                   "每行以 [编号] 开头，输出保持同样的 [编号] 标记与行数，一行一条译文，不要解释、不要合并或拆分行。")
     if memo:
         sys_prompt += f"翻译备忘（人物关系、称谓、代词性别以此为准）：{memo}"
-    payload = {
-        "model": _GOOGLE_TRANSLATE_MODEL,
-        "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": numbered},
-        ],
-    }
-    data = _gemini_chat(http, payload)
-    content = data["choices"][0]["message"]["content"]
+    content = _llm_chat(http, [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": numbered},
+    ])
     out, last = {}, None
     for line in content.splitlines():
         m = re.match(r"\s*\[(\d+)\]\s*(.*)", line)
@@ -1453,11 +1464,9 @@ def _gemini_translate_batch(http, texts, memo=""):
     missing = [i for i in range(1, len(texts) + 1) if not out.get(i)]
     for i in missing:
         # 单条补译
-        d1 = _gemini_chat(http, {"model": _GOOGLE_TRANSLATE_MODEL, "temperature": 0.2,
-             "messages": [
-                 {"role": "system", "content": "把这句字幕译成简体中文，只输出译文。"},
-                 {"role": "user", "content": texts[i - 1]}]})
-        out[i] = d1["choices"][0]["message"]["content"].strip()
+        out[i] = _llm_chat(http, [
+            {"role": "system", "content": "把这句字幕译成简体中文，只输出译文。"},
+            {"role": "user", "content": texts[i - 1]}]).strip()
     if len(out) != len(texts) or any(not out.get(i) for i in range(1, len(texts) + 1)):
         raise ValueError(f"翻译行数不齐 {len(out)}/{len(texts)}")
     return [out[i + 1] for i in range(len(texts))]
@@ -1809,7 +1818,7 @@ def process_video(video_path, opt, http):
     for it in other_items:
         if it.get("lang") in ("zh-CN", "zh-TW"):
             zh_others.append(it)
-        elif it.get("lang") == "ja" and _GOOGLE_API_KEY:
+        elif it.get("lang") == "ja" and _TRANSLATE_ON:
             it["translate"] = True
             zh_others.append(it)
     if len(zh_others) < len(other_items):
@@ -1822,8 +1831,8 @@ def process_video(video_path, opt, http):
     av_zh = [it for it in av_items if it.get("lang") in ("zh-CN", "zh-TW")]
     av_zh.sort(key=lambda it: (it["lang"] != "zh-CN",
                                abs(vdur - it["duration"]) if (vdur and it.get("duration")) else 1e9))
-    av_ja = [it for it in av_items if it.get("lang") == "ja" and _GOOGLE_API_KEY]
-    if av_items and not _GOOGLE_API_KEY and any(it.get("lang") == "ja" for it in av_items):
+    av_ja = [it for it in av_items if it.get("lang") == "ja" and _TRANSLATE_ON]
+    if av_items and not _TRANSLATE_ON and any(it.get("lang") == "ja" for it in av_items):
         errs.append("AVSubtitles 有日文字幕但未配翻译密钥")
     av_pool = av_zh + av_ja
 
